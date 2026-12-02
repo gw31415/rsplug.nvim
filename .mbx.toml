@@ -1,0 +1,3 @@
+# sailfish の proc-macro は env!("OUT_DIR") に書き込むため、mr-boxington (mbx) の
+# OUT_DIR 共有を切る。共有したままだと PermissionDenied でビルドが失敗する。
+share_out_dir = false
