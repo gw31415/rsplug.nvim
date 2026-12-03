@@ -1982,6 +1982,40 @@ mod runtime_hot_paths {
         run_scenario(&pack, "duplicate_maps", &["map_a", "map_b"]);
     }
 
+    /// on_map: depends で共有された依存は依存元すべてのトリガを持つ（集約 lazy_type）。
+    /// 一方のキーで依存ごと読み込んでも、もう一方の仮マッピングは残る (#77)。
+    #[tokio::test]
+    async fn on_map_shared_dependency_keeps_other_stub() {
+        let map = |pattern| FakeLazy::Map {
+            mode: Some('n'),
+            pattern,
+        };
+        let pack = build_pack(vec![
+            FakePlugin {
+                tag: "map_d",
+                files: vec![("plugin/init.lua", b"vim.g.map_d = true")],
+                lazy: vec![map("zL"), map("zK")],
+            },
+            FakePlugin {
+                tag: "map_a",
+                files: vec![("plugin/init.lua", b"vim.g.map_a = true")],
+                lazy: vec![map("zL")],
+            },
+            FakePlugin {
+                tag: "map_b",
+                files: vec![("plugin/init.lua", b"vim.g.map_b = true")],
+                lazy: vec![map("zK")],
+            },
+        ])
+        .await
+        .expect("build_pack");
+        run_scenario(
+            &pack,
+            "map_shared_dependency_keeps_other_stub",
+            &["map_a", "map_b", "map_d"],
+        );
+    }
+
     // ---- L1: common lazy runtime state + transactional packadd ----
 
     /// L1: packadd は成功の境界を通過したときだけ loaded になる。plugin/init.lua が

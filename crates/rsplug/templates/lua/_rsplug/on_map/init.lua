@@ -94,23 +94,6 @@ local M = {}
 -- 到達可能モードのうち未 setup のもの。plugin/on_map.stpl が設定する。
 M.pending_modes = {}
 
----pattern 関連の追跡を一括クリアする（pattern_modes / pattern_ids / 当該 pattern を含む id_patterns エントリ）。
-local function remove_pattern(pattern)
-	for _, id in ipairs(pattern_ids[pattern] or {}) do
-		local patterns = id_patterns[id]
-		if patterns then
-			patterns[pattern] = nil
-			if next(patterns) == nil then
-				id_patterns[id] = nil
-				id_pattern_order[id] = nil
-			end
-		end
-	end
-	pattern_modes[pattern] = nil
-	pattern_ids[pattern] = nil
-	pattern_id_set[pattern] = nil
-end
-
 ---全 pending モードが setup されたら watcher 用 augroup を削除する。pcall ガード・冪等。
 function M.retire()
 	if M._retired then
@@ -149,6 +132,10 @@ function M.setup(mode)
 				table.insert(pattern_modes[pattern], mode_char)
 				-- Collect all unique plugin IDs for this pattern
 				for _, id in ipairs(ids) do
+					-- 読み込み済みの id は retire() が二度と呼ばれないので登録しない。
+					if rsplug.loaded[id] then
+						goto next_id
+					end
 					if not pattern_id_set[pattern][id] then
 						pattern_id_set[pattern][id] = true
 						table.insert(pattern_ids[pattern], id)
@@ -162,6 +149,7 @@ function M.setup(mode)
 						id_patterns[id][pattern] = true
 						table.insert(id_pattern_order[id], pattern)
 					end
+					::next_id::
 				end
 
 				local replay = vim.api.nvim_replace_termcodes(pattern, true, false, true)
@@ -176,27 +164,11 @@ function M.setup(mode)
 						return ''
 					end
 
-					-- Collect all patterns that need to be deleted
-					-- (all patterns associated with the plugins being loaded)
-					local patterns_to_delete = {}
-					for _, id in ipairs(all_ids) do
-						for _, related_pattern in ipairs(id_pattern_order[id] or {}) do
-							patterns_to_delete[related_pattern] = true
-						end
-					end
-
-					-- Delete all related pattern mappings in all their modes
-					for pattern_to_delete, _ in pairs(patterns_to_delete) do
-						local modes = pattern_modes[pattern_to_delete] or {}
-						for _, m in ipairs(modes) do
-							del_stub(m, pattern_to_delete)
-						end
-						-- Clear tracking for this pattern (centralized removal)
-						remove_pattern(pattern_to_delete)
-					end
-
-					-- Load all plugins that registered this pattern
-					for _, id in ipairs(all_ids) do
+					-- 仮マッピングは読み込み後の retire() に任せ、ids が空になったパターンだけ消す。
+					-- 先に関連パターンを消すと、depends で共有された id 経由で、
+					-- まだ読み込まれていない別プラグインの仮マッピングまで消えてしまう。
+					-- retire() は pattern_ids を書き換えるので、走査用に複製しておく。
+					for _, id in ipairs { unpack(all_ids) } do
 						rsplug.packadd(id)
 					end
 
