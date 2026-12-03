@@ -643,6 +643,45 @@ scenarios.duplicate_maps = function()
 	return check_expect()
 end
 
+-- on_map: depends で共有された依存 D は依存元 A・B の両方のパターンに入る。
+-- A のキーで A と D を読んでも、B が未読込の B のキーの仮マッピングは残る (#77)。
+scenarios.map_shared_dependency_keeps_other_stub = function()
+	boot()
+	vim.cmd 'enew'
+	vim.cmd 'stopinsert'
+	require('_rsplug/on_map').setup 'n'
+	local function is_stub(lhs)
+		return vim.fn.maparg(lhs, 'n', false, true).desc == 'rsplug: lazy-load on_map'
+	end
+	vim.api.nvim_feedkeys('zL', 'x', false)
+	local loaded_a = vim.wait(300, function()
+		return vim.g.map_a and vim.g.map_d
+	end, 10)
+	if not loaded_a then
+		return ('zL did not load: map_a=%s map_d=%s'):format(vim.inspect(vim.g.map_a), vim.inspect(vim.g.map_d))
+	end
+	if vim.g.map_b then
+		return 'zL loaded map_b too'
+	end
+	if is_stub 'zL' then
+		return 'zL stub left after loading all of its ids'
+	end
+	if not is_stub 'zK' then
+		return 'zK stub was deleted although map_b is not loaded'
+	end
+	vim.api.nvim_feedkeys('zK', 'x', false)
+	local loaded_b = vim.wait(300, function()
+		return vim.g.map_b
+	end, 10)
+	if not loaded_b then
+		return 'zK did not load map_b'
+	end
+	if is_stub 'zK' then
+		return 'zK stub left after loading map_b'
+	end
+	return check_expect()
+end
+
 -- L1: ユーザパッケージの opt id を1つ取り出す（control 生成 id を除外）。
 -- 1ユーザパッケージのフィクスチャで、control パッケージ以外の opt ディレクトリを返す。
 local function user_opt_id()
