@@ -863,11 +863,11 @@ fn finish_node_early(
     nodes: &mut [NodeState],
     load_tasks: &mut tokio::task::JoinSet<LoadDone>,
     ctx: &LoadCtx,
-    finished: &mut Vec<LoadOutcome>,
+    finished: &mut Vec<(usize, LoadOutcome)>,
     idx: usize,
     outcome: LoadOutcome,
 ) {
-    finished.push(outcome);
+    finished.push((idx, outcome));
     nodes[idx].plugin = None;
     nodes[idx].early = None;
     let dependents = std::mem::take(&mut nodes[idx].dependents);
@@ -1045,7 +1045,9 @@ impl LoadScheduler {
         // Catalog resolution is local filesystem I/O. Bound it without blocking
         // the scheduler's parse and GraphQL event loop.
         let catalog_io = Arc::new(tokio::sync::Semaphore::new(8));
-        let mut finished: Vec<LoadOutcome> = Vec::new();
+        let mut finished: Vec<(usize, LoadOutcome)> = Vec::new();
+        // ノード index → 依存先ノード index（#84: Lua モジュールのトリガーを依存先へ伝える）。
+        let mut node_depends: Vec<Vec<usize>> = Vec::new();
         let mut nodes: Vec<NodeState> = Vec::new();
         // pre-ParsePhaseDone の staging（id-keyed）と conflict 検出表。両方 loop scope。
         let mut staging: HashMap<String, StagedEarly> = HashMap::new();
@@ -1208,6 +1210,7 @@ impl LoadScheduler {
                             for di in &dep_indices {
                                 nodes[*di].dependents.push(idx);
                             }
+                            node_depends.push(dep_indices);
                         }
 
                         // promotion: staging（dummy Plugin + EARLY 状態）を resolved Plugin の
@@ -1379,7 +1382,7 @@ impl LoadScheduler {
                         Error::Io(std::io::Error::other(format!("load task panicked: {e}")))
                     })?;
                     // LATE 完了（成功/エラー問わず）を格納し、依存元の pending_deps を進める。
-                    finished.push(outcome.map(|p| (p.loaded, p.canon_to_remove)));
+                    finished.push((idx, outcome.map(|p| (p.loaded, p.canon_to_remove))));
                     let dependents = std::mem::take(&mut nodes[idx].dependents);
                     for dep_idx in dependents {
                         if nodes[dep_idx].pending_deps > 0 {
@@ -1550,14 +1553,14 @@ impl LoadScheduler {
             }
         }
         msg(Message::LoadDone);
-        let (plugins, lock_infos, remove_canons) = finished
+        let (mut loaded, lock_infos, remove_canons) = finished
             .into_iter()
             .try_fold(
-                (BinaryHeap::new(), Vec::new(), Vec::new()),
-                |(mut plugins, mut locks, mut remove_canons), res| {
+                (Vec::new(), Vec::new(), Vec::new()),
+                |(mut plugins, mut locks, mut remove_canons), (idx, res)| {
                     let (result, canon_to_remove) = res?;
                     if let Some((loaded, lock_info)) = result {
-                        plugins.push(loaded);
+                        plugins.push((idx, loaded));
                         if let Some(lock_info) = lock_info {
                             locks.push(lock_info);
                         }
@@ -1569,6 +1572,9 @@ impl LoadScheduler {
                 },
             )
             .map_err(|e| *e)?;
+        rsplug::propagate_lua_module_triggers(&mut loaded, &node_depends);
+        let plugins: BinaryHeap<rsplug::LoadedPlugin> =
+            loaded.into_iter().map(|(_, plugin)| plugin).collect();
         Ok((plugins, lock_infos, remove_canons))
     }
 }

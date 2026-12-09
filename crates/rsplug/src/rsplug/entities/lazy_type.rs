@@ -119,17 +119,43 @@ pub enum LoadEvent {
 }
 
 /// Vimの自動コマンドの文字列を表す型。
+///
+/// `"Event"` か `"Event pattern"`（空白区切り）。パターンは `nvim_create_autocmd` の
+/// `pattern` にそのまま渡す（`BufReadCmd goda-filer://*` など。#85）。内部では
+/// 空白を1つに正規化した文字列を保持し、生成 Lua のキーにもこれを使う。
 #[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug)]
 pub struct Autocmd(Arc<String>);
+
+impl Autocmd {
+    /// イベント名。
+    pub fn event(&self) -> &str {
+        self.0.split_once(' ').map_or(self.0.as_str(), |(ev, _)| ev)
+    }
+
+    /// autocmd パターン（指定されていれば）。
+    pub fn pattern(&self) -> Option<&str> {
+        self.0.split_once(' ').map(|(_, pat)| pat)
+    }
+}
 
 impl FromStr for Autocmd {
     type Err = &'static str;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        static AUTOCMD_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[^\p{C}\p{Z}*]+$").unwrap());
-        if AUTOCMD_REGEX.is_match(s) {
-            Ok(Autocmd(Arc::new(s.to_string())))
-        } else {
-            Err("Autocmd must not contain control characters, spaces, or asterisks")
+        static EVENT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[^\p{C}\p{Z}*]+$").unwrap());
+        static PATTERN_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[^\p{C}\p{Z}]+$").unwrap());
+        const ERR: &str = "Autocmd must be an event name optionally followed by one space-separated pattern; \
+            the event must not contain control characters, spaces, or asterisks, \
+            and the pattern must not contain control characters or spaces";
+        if s.trim() != s {
+            return Err(ERR);
+        }
+        let parts: Vec<&str> = s.split(' ').filter(|part| !part.is_empty()).collect();
+        match parts.as_slice() {
+            [event] if EVENT_REGEX.is_match(event) => Ok(Autocmd(Arc::new(event.to_string()))),
+            [event, pattern] if EVENT_REGEX.is_match(event) && PATTERN_REGEX.is_match(pattern) => {
+                Ok(Autocmd(Arc::new(format!("{event} {pattern}"))))
+            }
+            _ => Err(ERR),
         }
     }
 }

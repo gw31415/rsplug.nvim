@@ -173,7 +173,8 @@ on_map = { n = "<leader>ff" }
 ```
 
 Supported triggers are `on_event`, `on_cmd`, `on_ft`, `on_func`, `on_map`, and
-`on_source`. A plugin's `lua/*.lua` module paths are also detected so a plain
+`on_source`. An `on_event` value may add an autocmd pattern after a space, such
+as `"BufReadCmd goda-filer://*"`, to load only for matching buffers. A plugin's `lua/*.lua` module paths are also detected so a plain
 `require 'module'` can load it automatically.
 
 `on_map` accepts a key for all modes, a mode table, or arrays of keys. Mode

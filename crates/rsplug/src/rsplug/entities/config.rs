@@ -441,6 +441,53 @@ mod tests {
         );
     }
     #[test]
+    fn plugin_config_deserializes_on_event_with_pattern() {
+        let config: Config = toml::from_str(
+            r#"
+            [[plugins]]
+            repo = "owner/plugin"
+            on_event = ["BufReadCmd  goda-filer://*", "SessionLoadPost"]
+            "#,
+        )
+        .unwrap();
+
+        let LazyType::Opt(events) = &config.plugins[0].lazy_type else {
+            panic!("expected opt")
+        };
+        let autocmds: Vec<(&str, Option<&str>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoadEvent::Autocmd(a) => Some((a.event(), a.pattern())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            autocmds,
+            vec![
+                ("BufReadCmd", Some("goda-filer://*")),
+                ("SessionLoadPost", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn on_event_rejects_malformed_patterns() {
+        for bad in [
+            "",
+            " BufReadCmd",
+            "BufReadCmd ",
+            "Buf*",
+            "BufReadCmd a b",
+            "BufReadCmd\tfoo",
+            "BufReadCmd\u{3000}foo",
+        ] {
+            assert!(bad.parse::<Autocmd>().is_err(), "{bad:?} must be rejected");
+        }
+        let ok: Autocmd = "BufReadCmd goda-filer://*".parse().unwrap();
+        assert_eq!(ok.to_string(), "BufReadCmd goda-filer://*");
+    }
+
+    #[test]
     fn plugin_config_deserializes_on_source() {
         let config: Config = toml::from_str(
             r#"

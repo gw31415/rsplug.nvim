@@ -1000,9 +1000,18 @@ mod runtime_hot_paths {
 
     /// ダミープラグン群から実際の `PackPlan::install` 経路で pack を構築する。
     pub(super) async fn build_pack(plugins: Vec<FakePlugin>) -> std::io::Result<BuiltPack> {
+        build_pack_with_depends(plugins, &[]).await
+    }
+
+    /// `build_pack` に依存関係（`depends[i]` = プラグイン i の依存先 index）を加えたもの。
+    /// スケジューラと同じく、pack に入れる前に `propagate_lua_module_triggers` を通す。
+    pub(super) async fn build_pack_with_depends(
+        plugins: Vec<FakePlugin>,
+        depends: &[Vec<usize>],
+    ) -> std::io::Result<BuiltPack> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_path_buf();
-        let mut heap = BinaryHeap::new();
+        let mut loaded_plugins = Vec::new();
         for (order, p) in plugins.into_iter().enumerate() {
             let snap = root.join(format!("snap-{order}"));
             let snapshot = RepoSnapshotIdentity::new(
@@ -1044,8 +1053,10 @@ mod runtime_hot_paths {
                 is_lazy_registration: false,
                 dotgit: false,
             };
-            heap.push(loaded);
+            loaded_plugins.push((order, loaded));
         }
+        propagate_lua_module_triggers(&mut loaded_plugins, depends);
+        let heap: BinaryHeap<LoadedPlugin> = loaded_plugins.into_iter().map(|(_, p)| p).collect();
         let mut plan = PackPlan::new();
         plan.load(heap);
         let packpath = root.join("packpath");
@@ -2014,6 +2025,65 @@ mod runtime_hot_paths {
             "map_shared_dependency_keeps_other_stub",
             &["map_a", "map_b", "map_d"],
         );
+    }
+
+    /// #84: 依存元が自動検出の Lua モジュールのトリガー（`require 'child'`）で読まれても、
+    /// 依存先が先に読まれる。依存元の設定トリガー（on_func 相当）とは別経路。
+    #[tokio::test]
+    async fn lua_module_trigger_loads_dependency_first() {
+        let pack = build_pack_with_depends(
+            vec![
+                FakePlugin {
+                    tag: "luadep_d",
+                    files: vec![
+                        ("plugin/init.lua", b"vim.g.luadep_d = true"),
+                        ("lua/luadep_d.lua", b"return {}"),
+                    ],
+                    lazy: vec![FakeLazy::Lua("luadep_d")],
+                },
+                FakePlugin {
+                    tag: "luadep_c",
+                    files: vec![(
+                        "lua/luadep_c.lua",
+                        b"vim.g.luadep_c_saw_d = vim.g.luadep_d == true\nreturn {}",
+                    )],
+                    lazy: vec![FakeLazy::Lua("luadep_c")],
+                },
+            ],
+            &[vec![], vec![0]],
+        )
+        .await
+        .expect("build_pack");
+        run_scenario(
+            &pack,
+            "lua_module_trigger_loads_dependency",
+            &["luadep_d", "luadep_c_saw_d"],
+        );
+    }
+
+    /// #85: `on_event = "BufReadCmd scheme://*"` はパターンに合うバッファだけで読み込み、
+    /// 読み込んだプラグインの BufReadCmd を同じバッファに再生する。
+    #[tokio::test]
+    async fn on_event_with_pattern_loads_and_replays_bufreadcmd() {
+        let pack = build_pack(vec![FakePlugin {
+            tag: "evpat",
+            files: vec![(
+                "plugin/init.lua",
+                b"vim.g.evpat = true\n\
+                  vim.api.nvim_create_autocmd('BufReadCmd', {\n\
+                    group = vim.api.nvim_create_augroup('evpat', { clear = true }),\n\
+                    pattern = 'rsplugtest://*',\n\
+                    callback = function(ctx)\n\
+                      vim.api.nvim_buf_set_lines(ctx.buf, 0, -1, false, { 'read ' .. ctx.match })\n\
+                      vim.g.evpat_reads = (vim.g.evpat_reads or 0) + 1\n\
+                    end,\n\
+                  })\n",
+            )],
+            lazy: vec![FakeLazy::Event("BufReadCmd rsplugtest://*")],
+        }])
+        .await
+        .expect("build_pack");
+        run_scenario(&pack, "on_event_pattern_bufreadcmd", &["evpat"]);
     }
 
     // ---- L1: common lazy runtime state + transactional packadd ----

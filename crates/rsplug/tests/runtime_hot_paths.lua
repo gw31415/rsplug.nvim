@@ -787,6 +787,39 @@ scenarios.transactional_error_retry = function()
 	return nil
 end
 
+-- #84: 依存元の Lua モジュールのトリガーで、依存先が先に読まれる。
+scenarios.lua_module_trigger_loads_dependency = function()
+	boot()
+	local ok, err = pcall(require, 'luadep_c')
+	if not ok then
+		return 'require("luadep_c") failed: ' .. tostring(err)
+	end
+	return check_expect()
+end
+
+-- #85: パターン付きの on_event。パターンに合わないバッファでは読まず、合うバッファで
+-- 読み込んでプラグインの BufReadCmd を再生する。
+scenarios.on_event_pattern_bufreadcmd = function()
+	boot()
+	vim.cmd.edit(vim.fn.fnameescape(vim.fn.tempname() .. '.txt'))
+	if vim.g.evpat then
+		return 'plugin must not load for a buffer outside the pattern'
+	end
+	vim.cmd.edit 'rsplugtest://hello'
+	local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+	if lines[1] ~= 'read rsplugtest://hello' then
+		return 'BufReadCmd was not replayed: ' .. vim.inspect(lines)
+	end
+	if vim.g.evpat_reads ~= 1 then
+		return 'BufReadCmd must run exactly once, ran ' .. tostring(vim.g.evpat_reads)
+	end
+	vim.cmd.edit 'rsplugtest://second'
+	if vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] ~= 'read rsplugtest://second' then
+		return 'plugin BufReadCmd did not handle the second buffer'
+	end
+	return check_expect()
+end
+
 local name = os.getenv 'RSPLUG_TEST_SCENARIO' or ''
 local fn = scenarios[name]
 if not fn then

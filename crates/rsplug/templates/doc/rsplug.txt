@@ -334,8 +334,15 @@ entry without removing its lazy configuration.
               directly.  If Neovim does not provide that event, rsplug uses a
               `User` autocmd with the requested name as its pattern.
 
-Each event name must be non-empty and must not contain control characters,
-Unicode whitespace, or `*`.
+Each value is an event name, optionally followed by one space and an autocmd
+pattern, as in `"BufReadCmd goda-filer://*"`.  The pattern is passed to
+|nvim_create_autocmd()| as is, so the plugin loads only for matching buffers
+or files.  After loading, rsplug replays the event for the plugin's own new
+autocmd groups, so a `*Cmd` event such as `BufReadCmd` still reads the buffer
+that triggered it.  The event name must be non-empty and must not contain
+control characters, Unicode whitespace, or `*`; the pattern must not contain
+control characters or whitespace.  A pattern needs a real Neovim event (use
+`"User Name"` for a `User` pattern).
 
 `on_cmd`:
 
