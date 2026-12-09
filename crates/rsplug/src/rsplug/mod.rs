@@ -12,6 +12,7 @@ pub use entities::error::Error;
 pub use entities::lockfile::{LockFile, LockedResource, LockedResourceType};
 pub use pack_plan::LoadedPlugin;
 pub use pack_plan::PackPlan;
+pub use pack_plan::propagate_lua_module_triggers;
 pub(crate) use plugin::EarlyOutcome;
 pub use plugin::Plugin;
 pub use plugin::RepoJobRegistry;

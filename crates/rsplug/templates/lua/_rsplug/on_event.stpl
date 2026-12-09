@@ -42,14 +42,23 @@ return {
 	end,
 	register_group = function(id) own_group_id = id end,
 	---@param ctx vim.api.keyset.create_autocmd.callback_args
-	autocmd_callback = function(ctx)
+	---@param key string?  setup が登録したキー（"Event" か "Event pattern"）
+	autocmd_callback = function(ctx, key)
 		-- (R2-4) 自身の loader を packadd 前に削除し、nested delivery を防ぐ。
 		if ctx.id ~= nil then
 			pcall(vim.api.nvim_del_autocmd, ctx.id)
 		end
 
 		-- (R2-7) トリガ対象 id を event2pkgid から取り出して削除し、ローカルで packadd する。
-		local key = (event2pkgid[ctx.event] ~= nil) and ctx.event or ctx.match
+		if key == nil then
+			key = (event2pkgid[ctx.event] ~= nil) and ctx.event or ctx.match
+		end
+		-- パターン付きのキー（"BufReadCmd goda-filer://*" など）は、再生でも同じ対象に当てる。
+		-- Buf*/FileType/Syntax はバッファ（名前・filetype）で照合されるので buffer を、
+		-- それ以外（FileReadCmd、OptionSet など）は ctx.match を pattern として渡す。
+		local patterned = key ~= ctx.event and ctx.event ~= 'User'
+		local by_buffer = not patterned or ctx.event:sub(1, 3) == 'Buf'
+			or ctx.event == 'FileType' or ctx.event == 'Syntax'
 		local ids = event2pkgid[key]
 		local to_load = {}
 		for _, id in ipairs(ids or {}) do
@@ -68,11 +77,14 @@ return {
 		---@param options vim.api.keyset.exec_autocmds
 		local function doautocmd(options)
 			local opts = {
-				buffer = ctx.buf,
 				modeline = false,
 				data = ctx.data,
-				pattern = ctx.event == 'User' and ctx.match or nil,
 			}
+			if ctx.event == 'User' or not by_buffer then
+				opts.pattern = ctx.match
+			else
+				opts.buffer = ctx.buf
+			end
 			-- Replay currently passes only a group. Copy the fixed option set
 			-- directly instead of allocating/deep-merging a temporary table.
 			if options and options.group ~= nil then opts.group = options.group end

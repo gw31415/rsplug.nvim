@@ -2,21 +2,27 @@
 local on_event = require '_rsplug/on_event'
 local group = vim.api.nvim_create_augroup(on_event.group, { clear = true })
 on_event.register_group(group)
-for _, ev in ipairs({<% for ev in events {%><%= lua_string(ev) %>,<%}%>}) do
+-- { key, event, pattern }。key は on_event.lua の event2pkgid のキー（"Event" か "Event pattern"）。
+for _, spec in ipairs({<% for ev in events {%>{<%= lua_string(ev) %>,<%= lua_string(ev.event()) %>,<% if let Some(pattern) = ev.pattern() { %><%= lua_string(pattern) %><% } else { %>nil<% } %>},<%}%>}) do
+	local key, ev, pattern = spec[1], spec[2], spec[3]
+	local callback = function(ctx) on_event.autocmd_callback(ctx, key) end
 	if vim.fn.exists('##' .. ev) ~= 0 then
-		on_event.register(ev, vim.api.nvim_create_autocmd(ev, {
+		on_event.register(key, vim.api.nvim_create_autocmd(ev, {
 			group = group,
-			callback = function(...) on_event.autocmd_callback(...) end,
+			callback = callback,
+			pattern = pattern,
 			once = true,
-			desc = 'rsplug on_event ' .. ev,
+			desc = 'rsplug on_event ' .. key,
 		}))
-	else
-		on_event.register(ev, vim.api.nvim_create_autocmd('User', {
+	elseif pattern == nil then
+		on_event.register(key, vim.api.nvim_create_autocmd('User', {
 			group = group,
-			callback = function(...) on_event.autocmd_callback(...) end,
+			callback = callback,
 			once = true,
 			pattern = ev,
 			desc = 'rsplug on_event User ' .. ev,
 		}))
+	else
+		vim.notify(('rsplug: on_event %q: unknown event %q'):format(key, ev), vim.log.levels.WARN)
 	end
 end

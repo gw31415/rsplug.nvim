@@ -278,6 +278,60 @@ impl LoadedPlugin {
     }
 }
 
+/// 依存元が自動検出で得た Lua モジュールのトリガーを、依存先（推移的）へ足す。
+///
+/// 依存先の `lazy_type` は resolve で依存元の設定トリガーを集約しているが、Lua モジュールの
+/// トリガーは各プラグインの snapshot を読んだ後（LATE）に足されるため集約に含まれない。
+/// そのまま `require 'dependent'` で依存元だけが読まれ、依存先が読まれないまま `lua_after` が
+/// 走っていた（#84）。全 LATE 完了後にここで依存先へ伝えることで、どのトリガーでも依存先の
+/// トリガー集合が依存元の上位集合になり、`LoadedPlugin` の `Ord`（イベント数の多い方を先に
+/// pop）により依存先が先に packadd される。
+///
+/// `plugins` は (ノード index, LoadedPlugin)、`depends[idx]` はノード `idx` の依存先 index。
+/// 読み込まれなかった（スキップされた）ノードも依存の経路としてはたどる。
+pub fn propagate_lua_module_triggers(
+    plugins: &mut [(usize, LoadedPlugin)],
+    depends: &[Vec<usize>],
+) {
+    let mut additions: BTreeMap<usize, BTreeSet<LoadEvent>> = BTreeMap::new();
+    for (idx, plugin) in plugins.iter() {
+        let LazyType::Opt(events) = &plugin.lazy_type else {
+            continue;
+        };
+        let modules: Vec<&LoadEvent> = events
+            .iter()
+            .filter(|ev| matches!(ev, LoadEvent::LuaModule(_)))
+            .collect();
+        if modules.is_empty() {
+            continue;
+        }
+        let mut visited = BTreeSet::from([*idx]);
+        let mut stack: Vec<usize> = depends.get(*idx).cloned().unwrap_or_default();
+        while let Some(dep) = stack.pop() {
+            if !visited.insert(dep) {
+                continue;
+            }
+            additions
+                .entry(dep)
+                .or_default()
+                .extend(modules.iter().map(|ev| (*ev).clone()));
+            if let Some(next) = depends.get(dep) {
+                stack.extend(next.iter().copied());
+            }
+        }
+    }
+    if additions.is_empty() {
+        return;
+    }
+    for (idx, plugin) in plugins.iter_mut() {
+        if let Some(events) = additions.remove(idx) {
+            for ev in events {
+                plugin.lazy_type &= ev;
+            }
+        }
+    }
+}
+
 /// FileItem の種別（file/dir）。実行時に遅延解決され `FileItem.kind` にキャッシュされる。
 /// 配置情報であり identity ではないため hash/eq には含めない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2670,6 +2724,69 @@ impl PackPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lua_plugin(order: usize, lazy_type: LazyType) -> LoadedPlugin {
+        LoadedPlugin {
+            source_names: BTreeSet::from([format!("p{order}")]),
+            lazy_type,
+            files: HowToPlaceFiles::default(),
+            script: SetupScript::default(),
+            order,
+            merge_enabled: false,
+            is_lazy_registration: false,
+            dotgit: false,
+        }
+    }
+
+    fn luam(name: &str) -> LoadEvent {
+        LoadEvent::LuaModule(LuaModule(Arc::new(name.to_string())))
+    }
+
+    /// #84: 依存元の Lua モジュールのトリガーは推移的な依存先にも伝わる。Start の依存先と、
+    /// 依存元でないプラグインは変わらない。
+    #[test]
+    fn propagate_lua_module_triggers_reaches_transitive_dependencies() {
+        let func = LoadEvent::VimFunc("child#open".parse().unwrap());
+        // 0 <- 1 <- 2 (2 depends on 1, 1 depends on 0); 3 is Start and a dependency of 2;
+        // 4 is unrelated.
+        let mut plugins = vec![
+            (
+                0,
+                lua_plugin(0, LazyType::Opt(BTreeSet::from([luam("base")]))),
+            ),
+            (
+                1,
+                lua_plugin(1, LazyType::Opt(BTreeSet::from([luam("mid")]))),
+            ),
+            (
+                2,
+                lua_plugin(
+                    2,
+                    LazyType::Opt(BTreeSet::from([luam("child"), func.clone()])),
+                ),
+            ),
+            (3, lua_plugin(3, LazyType::Start)),
+            (
+                4,
+                lua_plugin(4, LazyType::Opt(BTreeSet::from([luam("other")]))),
+            ),
+        ];
+        let depends = vec![vec![], vec![0], vec![1, 3], vec![], vec![]];
+        propagate_lua_module_triggers(&mut plugins, &depends);
+
+        let events = |idx: usize| match &plugins[idx].1.lazy_type {
+            LazyType::Opt(events) => events.clone(),
+            LazyType::Start => BTreeSet::new(),
+        };
+        assert_eq!(
+            events(0),
+            BTreeSet::from([luam("base"), luam("mid"), luam("child")])
+        );
+        assert_eq!(events(1), BTreeSet::from([luam("mid"), luam("child")]));
+        assert_eq!(events(2), BTreeSet::from([luam("child"), func]));
+        assert!(plugins[3].1.lazy_type.is_start());
+        assert_eq!(events(4), BTreeSet::from([luam("other")]));
+    }
 
     #[test]
     fn init_template_packadds_control_packages() {
