@@ -7,3 +7,6 @@
   Creating file and directory symlinks is required.
 - `--alias` and `--unalias` pin and unpin generations. Both
   `--switch-generation` and `RSPLUG_GENERATION` accept aliases.
+- Repeat `-p` to install or update selected plugins without refreshing
+  the others. Use `--overrides FILE` to try local checkouts independently
+  of the shared configuration.

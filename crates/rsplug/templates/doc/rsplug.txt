@@ -135,6 +135,16 @@ Options:
         snapshot.  An uninstalled repository is skipped; `--update` is not an
         install-all operation.  Conflicts with `--locked`.
 
+    -p, --plugin <NAME>
+        Select a plugin by name or repository. Repeat as needed. Other
+        plugins retain their published snapshots. --install includes
+        missing dependencies; --update alone requires them to be installed.
+
+    --overrides <FILE>
+        Map plugin names to local directories in a [local] TOML table.
+        Relative paths resolve against this file. Local plugins keep their
+        normal lazy loading but skip remote fetching and build/update hooks.
+
     --locked
         Use the full commit revisions recorded in the lock file.  No remote
         revision resolution is performed.  Every configured repository must
@@ -156,8 +166,8 @@ Options:
         Pin or unpin a generation without switching. See |rsplug-generations|.
 
     --switch-generation <ID_OR_ALIAS>
-        Point `init.lua` at the retained generation whose ID (or unique ID
-        prefix) is `<ID>`, and exit.  Neovim uses it from the next start.
+        Point `init.lua` at a retained generation by ID, unique prefix or
+        alias. Neovim uses it from the next start.
 
     -h, --help
         Print the command-line help and exit.
@@ -870,7 +880,7 @@ reserved.  Remove the alias with `--unalias NAME` before reassigning it.
 for future Neovim processes.  A normal sync publishes the configured plan.
 
 `registry.json` retains 64 recent generations.  Aliases and live Unix leases
-in `leases/<id>/` retain additional generations.  On publication, unreferenced
+in `generations/<id>/leases/` retain additional generations.  On publication, unreferenced
 directories and packages are collected together.  A clean refresh is a no-op.
 
 8.4 Watching for changes                                       *rsplug-watch*

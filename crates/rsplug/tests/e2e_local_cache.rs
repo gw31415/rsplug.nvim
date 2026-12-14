@@ -16,7 +16,11 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn run_rsplug(home: &Path, lockfile: &Path, config: &Path, mode: Option<&str>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rsplug"));
-    command.env("HOME", home).arg("--lockfile").arg(lockfile);
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .arg("--lockfile")
+        .arg(lockfile);
     if let Some(mode) = mode {
         command.arg(mode);
     }
@@ -157,6 +161,7 @@ fn isolated_local_git_install_refresh_and_locked_are_deterministic() {
     let cli = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_rsplug"))
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .env("RSPLUG_CONFIG_FILES", "/missing.toml")
             .args(args)
             .output()

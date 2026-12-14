@@ -47,7 +47,7 @@ return {
 		end
 
 		local manifest = ctl.manifest
-		if manifest.version == 2 and (manifest.runtime or {}).ftplugin ~= nil then
+		if manifest.schema == 2 and (manifest.runtime or {}).ftplugin ~= nil then
 			-- (R3-5) v2 マニフェストで ftplugin パスを解決（runtime lookup 無し）。
 			local paths = ctl.get_ft_runtime_files(new_ids, ft)
 			-- (R3-6) 新規 id を順に packadd。
@@ -60,7 +60,7 @@ return {
 				vim.cmd('source ' .. vim.fn.fnameescape(p))
 			end
 		else
-			-- v1 / 破損 manifest 互換: packadd 前後の runtime 差分で追加ファイルを拾う。
+			-- 破損 manifest の場合: packadd 前後の runtime 差分で追加ファイルを拾う。
 			local before_files = ctl.get_ft_runtime_file(ft)
 			for _, id in ipairs(new_ids) do
 				ctl.packadd(id)

@@ -190,8 +190,8 @@ with `--lockfile`. It records the resolved Git commit for each repository:
 }
 ```
 
-`--locked` requires every configured repository to have a lock entry and does
-not contact remotes. `--update` and `--locked` cannot be combined.
+`--locked` requires a lock entry for each selected remote repository, except
+local overrides. It is offline unless `--install` is also requested. `--update` and `--locked` cannot be combined.
 
 ## Configuration
 
@@ -285,7 +285,9 @@ The CLI stages new content privately and replaces the default link in one
 rename after the generation is complete. An unchanged installation does not
 copy packages or rebuild help. `registry.json` retains the newest 64 entries;
 additional generations are pinned by aliases and, on Unix, by live Neovim
-leases. Publication collects obsolete views and unreferenced packages together.
+leases in `generations/<id>/leases/`. Publication collects obsolete views and
+unreferenced packages together. On Windows, rsplug needs permission to create
+file and directory symlinks; it will not silently replace them with copies.
 
 ### Select and pin a generation
 
@@ -315,7 +317,8 @@ local generation = require('rsplug.init')
 return { workspace = { library = { generation.dir } } }
 ```
 
-Use `require('rsplug.generations.' .. id .. '.init')` for a specific ID.
+An explicit `require('rsplug.generations.' .. id .. '.init')` or
+`dofile` on that generation's own `init.lua` ignores `RSPLUG_GENERATION`.
 Both entries return `{ id, root, dir }`: `root` is the cache root and `dir`
 the absolute generation directory. In Neovim, `dofile` on a generation's
 `init.lua` works too. With `loadplugins` disabled, only metadata is returned.
@@ -351,7 +354,9 @@ end)
 rsplug [OPTIONS] <CONFIG_FILES>...
 rsplug --watch [OPTIONS] <CONFIG_FILES>...
 rsplug --list-generations
-rsplug --switch-generation <ID>
+rsplug --switch-generation <ID_OR_ALIAS>
+rsplug --alias <NAME[=ID_OR_ALIAS]>
+rsplug --unalias <NAME>
 rsplug --completion [SHELL]
 rsplug --man
 
@@ -363,7 +368,9 @@ rsplug --man
     --lockfile <LOCKFILE>  Override the lockfile path
     --watch                Rebuild whenever the config files change
     --list-generations     List retained generations, newest first
-    --switch-generation <ID>
+    --alias <NAME[=ID_OR_ALIAS]>  Pin a generation without switching
+    --unalias <NAME>       Remove an alias
+    --switch-generation <ID_OR_ALIAS>
                            Boot a retained generation from the next start
     --completion [SHELL]   Generate shell completion to stdout
                            [bash, zsh, fish, nu, powershell]
@@ -380,7 +387,7 @@ zsh completion script and `rsplug --man > rsplug.1`
 writes the section-1 man page.
 
 Default paths below `~/.cache/rsplug/` are `init.lua`, `repos/`,
-`generations/`, `opt/`, `registry.json`, `aliases/`, `leases/`, and `rsplug.lock.json`.
+`generations/`, `opt/`, `registry.json`, `aliases/`, and `rsplug.lock.json`.
 
 ## Further documentation
 

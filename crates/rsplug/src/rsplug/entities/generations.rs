@@ -93,12 +93,14 @@ async fn aliases(root: &Path) -> io::Result<BTreeMap<String, String>> {
         other => other?,
     };
     while let Some(entry) = entries.next_entry().await? {
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| bad("invalid alias"))?;
+        if !entry.file_type().await?.is_symlink() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
         if !valid_alias(&name) {
-            return Err(bad(format!("invalid alias {name:?}")));
+            continue;
         }
         let link = fs::read_link(entry.path()).await?;
         let id = link
@@ -136,7 +138,14 @@ async fn activate(root: &Path, id: &str) -> io::Result<()> {
 }
 
 async fn valid_packages(root: &Path, id: &str, plan: &GenerationPlan) -> bool {
-    let view = root.join(generation(id)).join("pack/_gen");
+    let dir = root.join(generation(id));
+    if !fs::symlink_metadata(dir.join("leases"))
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return false;
+    }
+    let view = dir.join("pack/_gen");
     for entry in &plan.entries {
         if !fs::symlink_metadata(root.join(entry))
             .await
@@ -188,6 +197,7 @@ pub(super) async fn publish_generation(
     let dir = root.join(generation(&id));
     let view = staged.join("pack/_gen");
     fs::create_dir_all(view.join("opt")).await?;
+    fs::create_dir(staged.join("leases")).await?;
     for entry in &plan.entries {
         if !fs::symlink_metadata(root.join(entry)).await?.is_dir() {
             return Err(bad(format!("incomplete package {entry}")));
@@ -214,6 +224,7 @@ pub(super) async fn publish_generation(
         // A retained generation can be selected again. Restore missing pieces
         // without ever truncating an entrypoint visible to another process.
         fs::create_dir_all(dir.join("pack/_gen/opt")).await?;
+        fs::create_dir_all(dir.join("leases")).await?;
         for entry in &plan.entries {
             let dest = dir.join("pack/_gen").join(entry);
             if fs::read_link(&dest).await.ok() != Some(package_target(entry)) {
@@ -231,7 +242,7 @@ pub(super) async fn publish_generation(
     }
     activate(root, &id).await
 }
-/// 起動中の Neovim が `leases/<世代ID>/<pid>.json` に置くリース。
+/// 起動中の Neovim が `generations/<世代ID>/leases/<pid>.json` に置くリース。
 /// 世代の loader が起動時に書き、`VimLeavePre` で消す。
 #[derive(Deserialize)]
 struct Lease {
@@ -279,7 +290,7 @@ async fn live_leases(gen_root: &Path) -> io::Result<BTreeMap<String, usize>> {
     #[cfg(unix)]
     {
         let host = hostname();
-        let mut generations = match fs::read_dir(gen_root.join("leases")).await {
+        let mut generations = match fs::read_dir(gen_root.join("generations")).await {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(live),
             other => other?,
         };
@@ -290,7 +301,7 @@ async fn live_leases(gen_root: &Path) -> io::Result<BTreeMap<String, usize>> {
             if !is_generation_name(&id) || !generation.file_type().await?.is_dir() {
                 continue;
             }
-            let mut leases = match fs::read_dir(generation.path()).await {
+            let mut leases = match fs::read_dir(generation.path().join("leases")).await {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
@@ -317,9 +328,7 @@ async fn live_leases(gen_root: &Path) -> io::Result<BTreeMap<String, usize>> {
                     tokio::fs::remove_file(&path).await.ok();
                 }
             }
-            if count == 0 {
-                tokio::fs::remove_dir(generation.path()).await.ok();
-            } else {
+            if count != 0 {
                 live.insert(id, count);
             }
         }
@@ -487,9 +496,21 @@ pub async fn remove_alias(root: &Path, name: &str) -> io::Result<()> {
 }
 
 /// One reachability calculation for both generation views and the package store.
+// No reader ever creates the leases directory. Claim it with rmdir so a
+// reader starting *after* the retention scan either pins the view or fails
+// before loading any package. A missing directory also covers interrupted GC.
+async fn claim_unused(dir: &Path) -> io::Result<bool> {
+    match fs::remove_dir(dir.join("leases")).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// If a protected manifest cannot be read, do not guess which packages to delete.
 pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
-    let kept = Retained::read(root).await?;
+    let mut kept = Retained::read(root).await?;
     let mut packages = HashSet::new();
     for id in &kept.ids {
         let plan = plan_at(root, id).await?;
@@ -502,6 +523,11 @@ pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
             continue;
         };
         if is_generation_name(&id) && !kept.ids.contains(&id) && dir.file_type().await?.is_dir() {
+            if !claim_unused(&dir.path()).await? {
+                packages.extend(plan_at(root, &id).await?.entries);
+                kept.ids.push(id);
+                continue;
+            }
             fs::remove_dir_all(dir.path()).await?;
         }
     }
@@ -550,6 +576,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_reader_and_gc_cannot_both_claim_a_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let leases = dir.join("leases");
+        fs::create_dir(&leases).await.unwrap();
+        let lease = leases.join("late.json");
+        fs::write(&lease, b"").await.unwrap();
+        assert!(!claim_unused(dir).await.unwrap());
+        fs::remove_file(&lease).await.unwrap();
+        assert!(claim_unused(dir).await.unwrap());
+        assert_eq!(
+            fs::write(&lease, b"").await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(claim_unused(dir).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn names_and_leases_protect_both_views_and_contents() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -564,6 +608,10 @@ mod tests {
             fs::read_link(root.join("init.lua")).await.unwrap(),
             generation(&new).join("init.lua")
         );
+        fs::create_dir_all(root.join("aliases")).await.unwrap();
+        fs::write(root.join("aliases/.DS_Store"), b"")
+            .await
+            .unwrap();
         assert_eq!(set_alias(root, "stable", Some(&old)).await.unwrap(), old);
         assert_eq!(set_alias(root, "stable", Some(&old)).await.unwrap(), old);
         assert!(set_alias(root, "stable", None).await.is_err());
@@ -586,7 +634,10 @@ mod tests {
         switch_generation(root, &new[..16]).await.unwrap();
         remove_alias(root, "stable").await.unwrap();
         truncate().await.unwrap();
-        let lease = root.join("leases").join(&old).join("active.json");
+        let lease = root
+            .join(generation(&old))
+            .join("leases")
+            .join("active.json");
         fs::create_dir_all(lease.parent().unwrap()).await.unwrap();
         fs::write(&lease, format!(r#"{{"pid":{}}}"#, std::process::id()))
             .await
@@ -634,7 +685,7 @@ mod tests {
     async fn foreign_and_recent_unreadable_leases_survive_but_dead_process_is_reaped() {
         let temp = tempfile::tempdir().unwrap();
         let id = "a".repeat(32);
-        let leases = temp.path().join("leases").join(&id);
+        let leases = temp.path().join(generation(&id)).join("leases");
         fs::create_dir_all(&leases).await.unwrap();
         fs::write(
             leases.join("foreign"),

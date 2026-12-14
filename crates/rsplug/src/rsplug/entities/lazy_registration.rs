@@ -726,14 +726,18 @@ fn build_source2pkgid(
     source_name2pkgid: BTreeMap<String, Vec<PluginIDStr>>,
     source_target2pkgid: BTreeMap<String, PluginIDStr>,
 ) -> Vec<(PluginIDStr, Vec<PluginIDStr>)> {
-    let mut source2pkgid = Vec::new();
-    for (source_name, pkgids) in source_name2pkgid {
-        if let Some(source_pkgid) = source_target2pkgid.get(&source_name) {
-            source2pkgid.push((source_pkgid.clone(), pkgids));
+    let mut grouped = BTreeMap::<PluginIDStr, Vec<PluginIDStr>>::new();
+    for (name, dependents) in source_name2pkgid {
+        if let Some(source) = source_target2pkgid.get(&name) {
+            let targets = grouped.entry(source.clone()).or_default();
+            for target in dependents {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
         }
     }
-    source2pkgid.sort_by(|(l, _), (r, _)| l.cmp(r));
-    source2pkgid
+    grouped.into_iter().collect()
 }
 
 #[derive(TemplateSimple)]
@@ -879,6 +883,24 @@ mod tests {
         assert!(rendered.contains("vim.cmd(command_line(cmd, args, cmdinfo))"));
         assert!(!rendered.contains("match '^E481:'"));
         assert!(!rendered.contains("vim.cmd(range .. cmdline)"));
+    }
+
+    #[test]
+    fn merged_sources_preserve_each_distinct_dependent_once() {
+        let source = b"merged".plugin_id().as_str();
+        let a = b"first".plugin_id().as_str();
+        let b = b"second".plugin_id().as_str();
+        let grouped = build_source2pkgid(
+            BTreeMap::from([
+                ("one".into(), vec![a.clone()]),
+                ("two".into(), vec![a.clone(), b.clone()]),
+            ]),
+            BTreeMap::from([
+                ("one".into(), source.clone()),
+                ("two".into(), source.clone()),
+            ]),
+        );
+        assert!(grouped == vec![(source, vec![a, b])]);
     }
 
     #[test]

@@ -582,6 +582,9 @@ end
 -- 現行（遅い）実装の nvim_get_runtime_file 呼出回数も記録する（R3 で 0 に tighten）。
 scenarios.ft_path_forms = function()
 	boot()
+	local ctl = require '_rsplug'
+	assert(ctl.manifest.schema == 2, 'generation schema missing')
+	ctl.get_ft_runtime_file = function() error('indexed generation must not scan runtime files') end
 	local b = scratch_buf()
 	vim.bo[b].filetype = 'lua'
 	return check_expect()
