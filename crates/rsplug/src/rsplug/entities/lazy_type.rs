@@ -14,7 +14,7 @@ use sailfish::runtime::Render;
 use serde_with::DeserializeFromStr;
 
 /// Startプラグインとするか、Optプラグインとするか
-#[derive(PartialEq, Eq, Clone, Hash, Debug)]
+#[derive(PartialEq, Eq, Clone, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum LazyType {
     /// Startプラグイン。起動時に読み込まれる。
     Start,
@@ -100,7 +100,9 @@ impl BitAndAssign<LoadEvent> for LazyType {
 }
 
 /// Optプラグインの読み込みイベントを表す。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize,
+)]
 pub enum LoadEvent {
     /// Vim の自動コマンドイベント。
     Autocmd(Autocmd),
@@ -123,7 +125,9 @@ pub enum LoadEvent {
 /// `"Event"` か `"Event pattern"`（空白区切り）。パターンは `nvim_create_autocmd` の
 /// `pattern` にそのまま渡す（`BufReadCmd goda-filer://*` など。#85）。内部では
 /// 空白を1つに正規化した文字列を保持し、生成 Lua のキーにもこれを使う。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug, serde::Serialize,
+)]
 pub struct Autocmd(Arc<String>);
 
 impl Autocmd {
@@ -173,7 +177,9 @@ impl fmt::Display for Autocmd {
 }
 
 /// Vimのユーザーコマンドの文字列を表す型。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug, serde::Serialize,
+)]
 pub struct UserCmd(Arc<String>);
 
 impl FromStr for UserCmd {
@@ -208,7 +214,9 @@ impl fmt::Display for UserCmd {
 }
 
 /// Vim function の文字列を表す型。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug, serde::Serialize,
+)]
 pub struct VimFunc(Arc<String>);
 
 impl VimFunc {
@@ -248,7 +256,9 @@ impl fmt::Display for VimFunc {
 }
 
 /// Vimのファイルタイプの文字列を表す型。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, DeserializeFromStr, Debug, serde::Serialize,
+)]
 pub struct FileType(Arc<String>);
 
 impl FromStr for FileType {
@@ -279,7 +289,9 @@ impl fmt::Display for FileType {
 }
 
 /// Vimのユーザーコマンドの文字列を表す型。
-#[derive(Hash, Clone, PartialOrd, Ord, PartialEq, Eq /*DeserializeFromStr*/, Debug)]
+#[derive(
+    Hash, Clone, PartialOrd, Ord, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize,
+)]
 pub struct LuaModule(pub(super) Arc<String>);
 
 // impl FromStr for LuaModule {

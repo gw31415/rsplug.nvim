@@ -8,6 +8,7 @@ pub mod merge_type;
 pub mod pack_plan;
 pub mod plugin;
 pub mod plugin_id;
+pub mod selection;
 
 mod lazy_registration;
 

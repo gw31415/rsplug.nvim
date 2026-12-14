@@ -23,7 +23,7 @@ impl<T: IntoIterator<Item = Config>> From<T> for Config {
 
 /// 設定ファイルの構造体
 #[serde_as]
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
     pub(crate) plugins: Vec<PluginConfig>,
@@ -47,8 +47,10 @@ impl Sum for Config {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Default, Deserialize, Clone)]
 pub struct CacheConfig {
+    #[serde(skip)]
+    pub(crate) snapshot: Option<selection::Snapshot>,
     #[serde(default, rename = "repo")]
     pub repo: Option<RepoSource>,
     /// pack に `.git` を複製する（git 利用プラグイン用）。`true` だと TarballFetch を無効化し GitFetch に強制する。
@@ -252,7 +254,7 @@ struct SetupScriptOne {
 }
 
 /// プラグインのセットアップに用いるスクリプト群
-#[derive(Clone, Default, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, Hash, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct SetupScript {
     /// Neovim 起動時に実行される Lua スクリプト
     pub lua_start: BTreeSet<String>,
@@ -643,6 +645,19 @@ impl Render for ModeChar {
 enum KeyPatternDeserializerInner {
     ModeMap(#[serde_as(as = "HashMap<_, OneOrMany<_>>")] HashMap<String, Vec<String>>),
     AllPattern(#[serde_as(as = "OneOrMany<_>")] Vec<String>),
+}
+
+impl serde::Serialize for KeyPattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(patterns) = self.0.get(&ModeChar(None)) {
+            return patterns.serialize(serializer);
+        }
+        self.0
+            .iter()
+            .map(|(mode, keys)| (mode.to_string(), keys))
+            .collect::<BTreeMap<_, _>>()
+            .serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for KeyPattern {

@@ -21,6 +21,10 @@ impl std::fmt::Debug for FileSpecifier {
 }
 
 impl FileSpecifier {
+    pub fn as_str(&self) -> &str {
+        &self.1
+    }
+
     pub fn matched(&self, filepath: impl AsRef<Path>) -> bool {
         let path = filepath.as_ref().to_string_lossy();
         let path = if path.contains('\\') {
