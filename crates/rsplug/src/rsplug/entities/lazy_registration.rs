@@ -1062,29 +1062,13 @@ mod runtime_hot_paths {
         let packpath = root.join("packpath");
         plan.install(&packpath).await?;
 
-        let mut control_ids = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(packpath.join("pack/_gen/generations")) {
-            for e in rd.flatten() {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json")
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    let value: serde_json::Value =
-                        serde_json::from_slice(&bytes).unwrap_or_default();
-                    if let Some(ids) = value
-                        .get("plan")
-                        .and_then(|plan| plan.get("control_ids"))
-                        .and_then(serde_json::Value::as_array)
-                    {
-                        control_ids.extend(
-                            ids.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(str::to_string),
-                        );
-                    }
-                }
-            }
-        }
+        let manifest = std::fs::canonicalize(packpath.join("init.lua"))
+            .unwrap()
+            .with_file_name("manifest.json");
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let mut control_ids: Vec<String> =
+            serde_json::from_value(value["control_ids"].clone()).unwrap();
         control_ids.sort();
         Ok(BuiltPack {
             packpath,
@@ -1796,7 +1780,7 @@ mod runtime_hot_paths {
         // 参照: 同じパッケージを同じ順 (control → 生成ランタイムの startup_plugins 順) で :packadd! する。
         let control_init = std::fs::read_to_string(
             packpath
-                .join("pack/_gen/opt")
+                .join("opt")
                 .join(&pack.control_ids[0])
                 .join("lua/_rsplug/init.lua"),
         )
@@ -1807,7 +1791,14 @@ mod runtime_hot_paths {
             .expect("startup_plugins table");
         let startup_ids: Vec<&str> = startup_line.split('"').skip(1).step_by(2).collect();
         assert_eq!(startup_ids.len(), 2, "{startup_line}");
-        let mut reference = format!("set packpath^={}\n", packpath.display());
+        let mut reference = format!(
+            "set packpath^={}\n",
+            std::fs::canonicalize(&init)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .display()
+        );
         for id in pack
             .control_ids
             .iter()
@@ -1902,22 +1893,18 @@ mod runtime_hot_paths {
         }])
         .await
         .expect("build_pack");
-        let manifest_path = pack.packpath.join(format!(
-            "pack/_gen/generations/{}.json",
-            pack.control_ids[0]
-        ));
+        let manifest_path = std::fs::canonicalize(pack.packpath.join("init.lua"))
+            .unwrap()
+            .with_file_name("manifest.json");
         let content = std::fs::read_to_string(&manifest_path).expect("manifest.json");
         assert!(
             !pack
                 .packpath
-                .join(format!(
-                    "pack/_gen/opt/{}/manifest.json",
-                    pack.control_ids[0]
-                ))
+                .join(format!("opt/{}/manifest.json", pack.control_ids[0]))
                 .exists()
         );
         let v: serde_json::Value = serde_json::from_str(&content).expect("valid json");
-        assert_eq!(v["version"], 2, "manifest must be v2: {content}");
+        assert_eq!(v["schema"], 2, "manifest must be v2: {content}");
         let lua = &v["runtime"]["ftplugin"]["lua"];
         assert!(lua.is_object(), "lua ftplugin index missing: {content}");
         // 登録されたのは1つの (ft,id) だけ。

@@ -21,7 +21,7 @@ function M.watch(cb)
 			return
 		end
 		local link = uv.fs_readlink(init)
-		local latest = link and vim.fn.fnamemodify(link, ':t:r')
+		local latest = link and vim.fn.fnamemodify(link, ':h:t')
 		if latest and latest ~= last then
 			last = latest
 			if latest ~= generation.id then

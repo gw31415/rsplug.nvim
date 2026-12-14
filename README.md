@@ -33,7 +33,7 @@ Highlights:
 Neovim must load the generated bootstrap file. Add this once to `init.lua`:
 
 ```lua
-dofile(vim.fn.expand '~/.cache/rsplug/init.lua')
+local generation = dofile(vim.fn.expand('~/.cache/rsplug/init.lua'))
 ```
 
 Install the binary with mise:
@@ -224,44 +224,54 @@ merge = false
 
 ## How loading works
 
-The CLI builds a generation under a private staging directory and publishes it
-into `pack/_gen/opt/` only after all files, manifests, and the loader succeed,
-swapping `init.lua` atomically — so a failed run leaves the previous generation
-bootable. It writes a generated control package and `init.lua`, and retains
-up to 64 generations (the current one and 63 previous ones). The bootstrap
-prepends the generated packpath and explicitly loads the current control package. At runtime, a
-trigger runs `lua_before`, loads the plugin, then runs `lua_after`.
+`~/.cache/rsplug/init.lua` is a symlink to `generations/<id>/init.lua`.
+Each generation has its own `pack/_gen/opt/` containing only its packages,
+linked to immutable copies in the shared `opt/` store. The generation's
+`manifest.json` records its plan and runtime index, while `inputs.json`
+freezes the inputs for partial changes. The loader prepends only this
+generation to `packpath`. A trigger runs `lua_before`, loads the plugin, then
+runs `lua_after`.
 
-Compatible entries with non-conflicting files can share one pack entry. Help
-files are collected for a single helptags pass. Snapshot manifests make the
-merge and copy decisions without repeatedly walking repository trees; their
-indexed filetype paths are validated while resolving and de-duplicated in
-stable manifest order. Manifests are only a cache and filesystem fallback
-preserves correctness. The current and retained generation IDs are tracked in
-`pack/_gen/generations/registry.json`; an identical, intact generation is a
-true no-op and does not recopy packages or regenerate help files.
+The CLI stages new content privately and replaces the default link in one
+rename after the generation is complete. An unchanged installation does not
+copy packages or rebuild help. `registry.json` retains the newest 64 entries;
+additional generations are pinned by aliases and, on Unix, by live Neovim
+leases. Publication collects obsolete views and unreferenced packages together.
 
-Each generation's bootstrap is kept as `~/.cache/rsplug/generations/<id>.lua`,
-and `~/.cache/rsplug/init.lua` is a symlink to one of them. List the retained
-generations and switch between them with:
+### Select and pin a generation
 
 ```bash
-rsplug --list-generations          # newest first; `*` marks the current one
-rsplug --switch-generation <id>    # full ID or a unique prefix
+rsplug --list-generations        # * = default; also shows aliases and usage
+rsplug --alias stable            # pin the default without switching
+rsplug --alias study=1234abcd    # ID, unique ID prefix or another alias
+RSPLUG_GENERATION=stable nvim    # one process only
+rsplug --switch-generation study # change the default for future processes
+rsplug --unalias stable          # remove the name, not the default
 ```
 
-Switching only repoints `init.lua`; restart Neovim to use it. The next normal
-`rsplug` run publishes the generation built from your configuration again.
-To boot a retained generation for a single Neovim process instead:
+Alias names start with a lowercase ASCII letter, use up to 64 letters,
+digits, `-` or `_` and cannot be entirely hexadecimal. Assigning the same
+name to another generation fails; remove it first. A normal sync publishes
+the configured generation again. `RSPLUG_GENERATION` accepts a full ID or
+alias, not a prefix. Missing or invalid selections fall back to the default.
 
-```bash
-RSPLUG_GENERATION=<id> nvim
+### Use the same packages from Lua
+
+In a Lua language server's `.emmyrc.lua`, point the library at one generation,
+not the shared store:
+
+```lua
+package.path = os.getenv('HOME') .. '/.cache/?.lua;' .. package.path
+local generation = require('rsplug.init')
+return { workspace = { library = { generation.dir } } }
 ```
 
-An invalid or pruned ID falls back to the current generation.
-
-A generation that a running Neovim was started with is kept even beyond the
-64 retained ones (Unix), so publishing never breaks a running Neovim.
+Use `require('rsplug.generations.' .. id .. '.init')` for a specific ID.
+Both entries return `{ id, root, dir }`: `root` is the cache root and `dir`
+the absolute generation directory. In Neovim, `dofile` on a generation's
+`init.lua` works too. With `loadplugins` disabled, only metadata is returned.
+A second generation in the same Neovim process returns its own metadata
+and warns instead of replacing the loaded plugins.
 
 ## Watching for changes
 
@@ -319,7 +329,7 @@ zsh completion script and `rsplug --man > rsplug.1`
 writes the section-1 man page.
 
 Default paths below `~/.cache/rsplug/` are `init.lua`, `repos/`,
-`pack/_gen/`, and `rsplug.lock.json`.
+`generations/`, `opt/`, `registry.json`, `aliases/`, `leases/`, and `rsplug.lock.json`.
 
 ## Further documentation
 

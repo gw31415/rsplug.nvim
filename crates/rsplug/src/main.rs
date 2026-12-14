@@ -20,7 +20,7 @@ use std::{
     bin = "rsplug",
     about,
     version,
-    usage = "Usage: rsplug [OPTIONS] <CONFIG_FILES>...\n       rsplug --watch [OPTIONS] <CONFIG_FILES>...\n       rsplug --list-generations\n       rsplug --switch-generation <ID>\n       rsplug --completion [SHELL]\n       rsplug --man",
+    usage = "Usage: rsplug [OPTIONS] <CONFIG_FILES>...\n       rsplug --watch [OPTIONS] <CONFIG_FILES>...\n       rsplug --list-generations\n       rsplug --switch-generation <ID_OR_ALIAS>\n       rsplug --alias <NAME=ID>\n       rsplug --unalias <NAME>\n       rsplug --completion [SHELL]\n       rsplug --man",
     unknown_flags = "error",
     args_override_self = false,
     completion
@@ -53,6 +53,12 @@ struct Args {
     /// Boot a retained generation (ID or unique prefix) from the next Neovim start
     #[usage(long, value_name = "ID", exclusive)]
     switch_generation: Option<String>,
+    /// Name and retain a generation (NAME=ID, or NAME for current)
+    #[usage(long, value_name = "NAME=ID", exclusive)]
+    alias: Option<String>,
+    /// Remove a generation alias without changing the active generation
+    #[usage(long, value_name = "NAME", exclusive)]
+    unalias: Option<String>,
     /// Glob-patterns of the config files. Split by ':' to specify multiple patterns
     #[usage(
         arg,
@@ -60,7 +66,7 @@ struct Args {
             "--completion",
             "--man",
             "--list-generations",
-            "--switch-generation"
+            "--switch-generation", "--alias", "--unalias"
         ],
         env = "RSPLUG_CONFIG_FILES",
         delimiter = ':',
@@ -80,6 +86,12 @@ struct StandaloneArgs {
     list_generations: bool,
     #[usage(long, value_name = "ID", exclusive)]
     switch_generation: Option<String>,
+    /// Name and retain a generation (NAME=ID, or NAME for current)
+    #[usage(long, value_name = "NAME=ID", exclusive)]
+    alias: Option<String>,
+    /// Remove a generation alias without changing the active generation
+    #[usage(long, value_name = "NAME", exclusive)]
+    unalias: Option<String>,
     #[usage(arg)]
     config_files: Vec<String>,
 }
@@ -134,9 +146,14 @@ fn standalone_mode_requested() -> bool {
         .any(|arg| {
             let arg = arg.to_string_lossy();
             ["--man", "--list-generations"].contains(&arg.as_ref())
-                || ["--completion", "--switch-generation"]
-                    .iter()
-                    .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
+                || [
+                    "--completion",
+                    "--switch-generation",
+                    "--alias",
+                    "--unalias",
+                ]
+                .iter()
+                .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
         })
 }
 
@@ -168,6 +185,9 @@ async fn list_generations() -> Result<(), Error> {
         }
         if !generation.bootable {
             notes.push("missing packages".to_string());
+        }
+        if !generation.aliases.is_empty() {
+            notes.push(format!("aliases: {}", generation.aliases.join(", ")));
         }
         match generation.in_use {
             0 => {}
@@ -217,7 +237,7 @@ async fn config_snapshot(config_files: &[String]) -> ConfigSnapshot {
     Ok(snapshot)
 }
 
-/// `pack/_gen/.watch.lock` を取る。ほかの `--watch` が持っていれば `None`。
+/// `.watch.lock` を取る。ほかの `--watch` が持っていれば `None`。
 #[cfg(unix)]
 fn try_lock_watch(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
@@ -249,7 +269,7 @@ async fn watch_config_files(config_files: Vec<String>) -> Result<(), Error> {
             "--watch cannot read the config from standard input",
         )));
     }
-    let gen_root = DEFAULT_APP_DIR.join("pack").join("_gen");
+    let gen_root = DEFAULT_APP_DIR.to_path_buf();
     tokio::fs::create_dir_all(&gen_root).await?;
     #[cfg(unix)]
     let Some(_lock) = try_lock_watch(&gen_root.join(".watch.lock"))? else {
@@ -368,11 +388,26 @@ async fn app() -> Result<(), Error> {
             man,
             list_generations: list,
             switch_generation,
+            alias,
+            unalias,
             config_files: _,
         } = StandaloneArgs::parse();
 
         if list {
             return list_generations().await;
+        }
+        if let Some(spec) = alias {
+            let (name, query) = spec
+                .split_once('=')
+                .map_or((spec.as_str(), None), |(n, q)| (n, Some(q)));
+            let id = rsplug::pack_plan::set_alias(DEFAULT_APP_DIR.as_path(), name, query).await?;
+            writeln!(std::io::stdout().lock(), "{name} -> {id}")?;
+            return Ok(());
+        }
+        if let Some(name) = unalias {
+            rsplug::pack_plan::remove_alias(DEFAULT_APP_DIR.as_path(), &name).await?;
+            writeln!(std::io::stdout().lock(), "removed alias {name}")?;
+            return Ok(());
         }
         if let Some(query) = switch_generation {
             let generation =
@@ -412,6 +447,8 @@ async fn app() -> Result<(), Error> {
         man: _,
         list_generations: _,
         switch_generation: _,
+        alias: _,
+        unalias: _,
         config_files,
     } = Args::parse();
 

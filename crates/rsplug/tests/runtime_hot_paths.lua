@@ -690,7 +690,7 @@ local function user_opt_id()
 	for c in string.gmatch(os.getenv 'RSPLUG_TEST_CONTROL_ID' or '', '[^,]+') do
 		control[c] = true
 	end
-	for name, type in vim.fs.dir(packpath .. '/pack/_gen/opt') do
+	for name, type in vim.fs.dir(packpath .. '/opt') do
 		if type == 'directory' and not control[name] then
 			return name
 		end

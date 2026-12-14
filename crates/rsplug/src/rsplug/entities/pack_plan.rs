@@ -27,8 +27,10 @@ mod merge;
 
 #[path = "generations.rs"]
 mod generations;
-use generations::live_leases;
-pub use generations::{list_generations, switch_generation};
+use generations::{collect_generations, generation_is_current, publish_generation};
+pub use generations::{
+    current_inputs, list_generations, remove_alias, set_alias, switch_generation,
+};
 
 /// Git リポジトリ snapshot の論理 identity。
 ///
@@ -110,6 +112,7 @@ pub(super) struct SnapshotHandle {
 #[derive(Hash)]
 struct SnapshotKeyInput<'a> {
     schema: u8,
+
     head_rev: &'a [u8],
     build: &'a [String],
     lua_build: Option<&'a str>,
@@ -1029,25 +1032,6 @@ struct Files {
 }
 
 #[cfg(unix)]
-fn os_string_to_install_key(name: OsString) -> Box<[u8]> {
-    use std::os::unix::ffi::OsStringExt;
-
-    name.into_vec().into_boxed_slice()
-}
-
-#[cfg(windows)]
-fn os_string_to_install_key(name: OsString) -> Box<[u8]> {
-    // PluginIDStr directory names are generated from lowercase hexadecimal
-    // ASCII. Windows stores OsString as WTF-8/UTF-16 internally, but converting
-    // the directory name back through UTF-8 is lossless for these IDs and avoids
-    // Unix-only OsStringExt::into_vec().
-    name.to_string_lossy()
-        .into_owned()
-        .into_bytes()
-        .into_boxed_slice()
-}
-
-#[cfg(unix)]
 async fn symlink_file(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
     tokio::fs::symlink(original, link).await
 }
@@ -1061,7 +1045,7 @@ async fn symlink_file(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io:
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// 新世代を構築する一時ディレクトリ。
-/// `pack/_gen/.staging-<control_id>-<pid>-<nonce>/` 配下にパッケージを置き、
+/// `.staging-<control_id>-<pid>-<nonce>/` 配下にパッケージを置き、
 /// 公開（`opt/` への rename）されるまで Neovim からは参照されない。失敗時は丸ごと破棄できる。
 fn staging_root(gen_root: &Path, control_id: &str) -> PathBuf {
     let nonce = STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1135,14 +1119,12 @@ async fn cleanup_stale_staging(gen_root: &Path) {
 }
 
 /// 並行 rsplug 実行による publish 競合を直列化するための排他ロック（Unix）。
-/// `pack/_gen/.lock` に対する flock(LOCK_EX)。返した File が drop すると解放される。
-#[cfg(unix)]
+/// `.lock` に対する flock(LOCK_EX)。返した File が drop すると解放される。
 struct InstallLock {
     _file: std::fs::File,
     acquired_at: std::time::Instant,
 }
 
-#[cfg(unix)]
 impl Drop for InstallLock {
     fn drop(&mut self) {
         crate::rsplug::perf::incr_duration_micros(
@@ -1155,9 +1137,7 @@ impl Drop for InstallLock {
     }
 }
 
-#[cfg(unix)]
 async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
-    use std::os::fd::AsRawFd;
     let lock_path = gen_root.join(".lock");
     let started_at = std::time::Instant::now();
     tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
@@ -1167,9 +1147,7 @@ async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
             .read(true)
             .write(true)
             .open(&lock_path)?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        file.lock()?;
         Ok(file)
     })
     .await
@@ -1186,114 +1164,6 @@ async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
     })
 }
 
-/// 切り替え・ロールバック用に保持する世代数（現在の世代を含む）。
-const RETAIN_GENERATIONS: usize = 64;
-const GENERATION_REGISTRY_FILE: &str = "registry.json";
-
-/// 生成 manifest（R1: v2）。`runtime` は `#[serde(default)]` により、保持されている
-/// v1 manifest（`runtime` 無し）もそのままデシリアライズできる。
-#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
-struct GenerationManifest {
-    version: u8,
-    entries: Vec<String>,
-    #[serde(default)]
-    generation_id: String,
-    #[serde(default)]
-    plan: Option<GenerationPlan>,
-    #[serde(default)]
-    runtime: RuntimeManifest,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct GenerationRegistry {
-    generations: Vec<String>,
-}
-
-async fn read_generation_registry(gen_root: &Path) -> Vec<String> {
-    let path = gen_root.join("generations").join(GENERATION_REGISTRY_FILE);
-    let Ok(content) = tokio::fs::read(&path).await else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<GenerationRegistry>(&content)
-        .ok()
-        .map(|registry| registry.generations)
-        .unwrap_or_default()
-}
-
-fn is_generation_name(name: &str) -> bool {
-    name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// registry から外れた世代の manifest と loader を消す。パッケージは GC 済みか
-/// 次回 GC 対象なので、残しておくと起動できない世代が選べてしまう。ただし起動中の
-/// Neovim がリースを持つ世代は使用中なので残す。
-/// registry の読み書きと競合しないよう install lock 保持中に呼ぶ。
-async fn prune_unregistered_generations(gen_root: &Path, packpath: &Path) {
-    let registry = read_generation_registry(gen_root).await;
-    if registry.is_empty() {
-        return;
-    }
-    let leased = live_leases(gen_root).await;
-    let Ok(mut entries) = tokio::fs::read_dir(gen_root.join("generations")).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !is_generation_name(name)
-            || registry.iter().any(|kept| kept == name)
-            || leased.contains_key(name)
-        {
-            continue;
-        }
-        let loader = packpath
-            .join("generations")
-            .join(name)
-            .with_extension("lua");
-        tokio::fs::remove_file(&loader).await.ok();
-        tokio::fs::remove_file(&path).await.ok();
-    }
-}
-
-/// `init.lua` を `generations/<name>.lua` への symlink に原子的に付け替える。
-/// remove+symlink には init.lua が一時消失する窓があるため、temp symlink を作って
-/// rename で原子置換する（POSIX では既存ファイルへの rename は原子）。
-async fn point_init_to(packpath: &Path, loader: &Path) -> io::Result<()> {
-    let init_path = packpath.join("init.lua");
-    let tmp = packpath.join(".init.lua.swap");
-    // 中断された前回実行の残骸があると symlink 作成が EEXIST になる。
-    let _ = tokio::fs::remove_file(&tmp).await;
-    symlink_file(loader, &tmp).await?;
-    if tokio::fs::rename(&tmp, &init_path).await.is_err() {
-        // Windows 等で既存ファイルへの rename が失敗する場合は remove+rename に fallback。
-        let _ = tokio::fs::remove_file(&init_path).await;
-        tokio::fs::rename(&tmp, &init_path).await?;
-    }
-    Ok(())
-}
-
-async fn write_generation_registry(gen_root: &Path, current: &str) -> io::Result<()> {
-    let mut generations = read_generation_registry(gen_root).await;
-    generations.retain(|name| name != current);
-    generations.insert(0, current.to_string());
-    generations.truncate(RETAIN_GENERATIONS);
-    let registry =
-        serde_json::to_vec_pretty(&GenerationRegistry { generations }).map_err(io::Error::other)?;
-    let path = gen_root.join("generations").join(GENERATION_REGISTRY_FILE);
-    let tmp = path.with_extension(format!(
-        "json.tmp-{}",
-        STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed)
-    ));
-    crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::GenerationRegistryWrite);
-    tokio::fs::write(&tmp, registry).await?;
-    tokio::fs::rename(tmp, path).await
-}
-
 /// v2 manifest のランタイム側インデックス。現在は ftplugin のみ。
 /// `ftplugin`: `ft -> id -> [opt/<id>/ftplugin/...]`（generation root 相対パス）。
 #[derive(Clone, Debug, Hash, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1307,6 +1177,8 @@ struct RuntimeManifest {
 #[derive(Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
 struct GenerationPlan {
     schema: u8,
+    inputs_hash: String,
+    loader_hash: String,
     merge_abi: u8,
     entries: Vec<String>,
     control_ids: Vec<String>,
@@ -1314,12 +1186,21 @@ struct GenerationPlan {
 }
 
 impl GenerationPlan {
-    const SCHEMA: u8 = 1;
+    const SCHEMA: u8 = 2;
     const MERGE_ABI: u8 = 1;
 
-    fn new(entries: Vec<String>, control_ids: &[PluginIDStr], runtime: RuntimeManifest) -> Self {
+    fn new(
+        entries: Vec<String>,
+        control_ids: &[PluginIDStr],
+        runtime: RuntimeManifest,
+        inputs: &[u8],
+    ) -> Self {
         Self {
             schema: Self::SCHEMA,
+            loader_hash: crate::rsplug::util::hash::digest_hash_hex_string(include_str!(
+                "../../../templates/init.stpl"
+            )),
+            inputs_hash: crate::rsplug::util::hash::digest_hash_hex_string(inputs),
             merge_abi: Self::MERGE_ABI,
             entries,
             control_ids: control_ids.iter().map(ToString::to_string).collect(),
@@ -1336,101 +1217,30 @@ impl GenerationPlan {
 #[template(path = "init.stpl")]
 #[template(escape = false)]
 struct InitTemplate<'a> {
-    control_ids: &'a [&'a str],
+    control_ids: &'a [String],
+    root: &'a str,
+    generation_id: &'a str,
 }
 
-fn render_init<S: AsRef<str>>(control_ids: &[S]) -> Vec<u8> {
-    let control_ids: Vec<&str> = control_ids.iter().map(AsRef::as_ref).collect();
+fn render_init(root: &Path, generation_id: &str, control_ids: &[String]) -> io::Result<Vec<u8>> {
+    let root = root.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot encode a non-UTF-8 cache path in Lua",
+        )
+    })?;
     InitTemplate {
-        control_ids: &control_ids,
+        root,
+        generation_id,
+        control_ids,
     }
     .render_once()
     .map(String::into_bytes)
-    .unwrap_or_else(|_| Vec::new())
+    .map_err(io::Error::other)
 }
 
 /// `true` は生成物を公開し、`false` は既存の完全な generation を再利用した。
 pub type GenerationPublished = bool;
-
-/// 既存 generation が今回の計画と完全に一致し、ローダーも正常なら再公開を省略する。
-///
-/// S1 前のため ft index の読み取り自体は必要だが、コピー・metadata/loader/init の書き込みと
-/// retention/GC を避けられる。欠損や破損はすべて `false` に倒し通常 publish で修復する。
-async fn generation_is_current(
-    gen_root: &Path,
-    control_ids: &[PluginIDStr],
-    generation_entries: &[String],
-    init_content: &[u8],
-    packpath: &Path,
-    desired_plan: Option<&GenerationPlan>,
-) -> bool {
-    for entry in generation_entries {
-        let Ok(metadata) = tokio::fs::symlink_metadata(gen_root.join(entry)).await else {
-            return false;
-        };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return false;
-        }
-    }
-    // A script-only/empty plan has no control package or generation manifest;
-    // its durable pointer is the plain root init.lua written by the publisher.
-    if control_ids.is_empty() {
-        return tokio::fs::read(packpath.join("init.lua"))
-            .await
-            .is_ok_and(|content| content == init_content)
-            && tokio::fs::symlink_metadata(packpath.join("init.lua"))
-                .await
-                .is_ok_and(|metadata| !metadata.file_type().is_symlink());
-    }
-    let control_id = &control_ids[0];
-    let generation_name = desired_plan
-        .map(GenerationPlan::id)
-        .unwrap_or_else(|| control_id.to_string());
-    let manifest_path = gen_root
-        .join("generations")
-        .join(&generation_name)
-        .with_extension("json");
-    let Ok(content) = tokio::fs::read(&manifest_path).await else {
-        return false;
-    };
-    let Ok(current) = serde_json::from_slice::<GenerationManifest>(&content) else {
-        return false;
-    };
-    if current.version != 2 || current.entries != generation_entries {
-        return false;
-    }
-    if let Some(plan) = desired_plan
-        && (current.plan.as_ref() != Some(plan) || current.generation_id != plan.id())
-    {
-        return false;
-    }
-    let loader = packpath
-        .join("generations")
-        .join(&generation_name)
-        .with_extension("lua");
-    let Ok(loader_content) = tokio::fs::read(&loader).await else {
-        return false;
-    };
-    if loader_content != init_content {
-        return false;
-    }
-    let init_path = packpath.join("init.lua");
-    if !tokio::fs::symlink_metadata(&init_path)
-        .await
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return false;
-    }
-    // 同じ内容の generation が残っていても、init.lua が別の generation を指していれば
-    // 再利用ではなく切り替えが必要。
-    match (
-        tokio::fs::canonicalize(&init_path).await,
-        tokio::fs::canonicalize(&loader).await,
-    ) {
-        (Ok(current), Ok(desired)) => current == desired,
-        _ => false,
-    }
-}
 
 // ---- pack copy 戦略（Phase 6c） ----
 // 配置入口を `FileSource::yank` → `place_path` → `copy_tree`/`copy_file_with_strategy`
@@ -1794,111 +1604,6 @@ async fn ficlone_file(src: &Path, dst: &Path) -> io::Result<()> {
     .map_err(|e| io::Error::other(format!("ficlone join failed: {e}")))?
 }
 
-fn manifest_entries(manifest: &GenerationManifest) -> HashSet<Box<[u8]>> {
-    manifest
-        .entries
-        .iter()
-        .map(|entry| entry.as_bytes().to_vec().into_boxed_slice())
-        .collect()
-}
-
-async fn retained_manifest_entries(
-    gen_root: &Path,
-    current_generation_names: &[String],
-    current_manifest: &GenerationManifest,
-) -> io::Result<HashSet<Box<[u8]>>> {
-    let current_control_set: HashSet<Box<[u8]>> = current_generation_names
-        .iter()
-        .map(|id| id.as_bytes().to_vec().into_boxed_slice())
-        .collect();
-    let generations_root = gen_root.join("generations");
-    let mut registry = read_generation_registry(gen_root).await;
-    // Pre-registry installations have no ordering metadata. Reconstruct a
-    // bounded, deterministic candidate list once during publication so an
-    // upgrade does not immediately discard every older bootable generation.
-    if registry.is_empty()
-        && let Ok(mut entries) = tokio::fs::read_dir(&generations_root).await
-    {
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
-                registry.push(name.to_string());
-            }
-        }
-        registry.sort();
-    }
-
-    let mut retained_entries = manifest_entries(current_manifest);
-    let mut retained_count = current_generation_names.len();
-    for generation_name in registry {
-        if current_control_set.contains(generation_name.as_bytes()) {
-            continue;
-        }
-        if retained_count >= RETAIN_GENERATIONS {
-            break;
-        }
-        if generation_name.len() != 32
-            || !generation_name.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            continue;
-        }
-        let path = generations_root
-            .join(&generation_name)
-            .with_extension("json");
-        if let Ok(content) = tokio::fs::read(&path).await
-            && let Ok(manifest) = serde_json::from_slice::<GenerationManifest>(&content)
-        {
-            crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::RetentionManifestRead);
-            retained_entries.extend(manifest_entries(&manifest));
-            retained_count += 1;
-        }
-    }
-    // 起動中の Neovim が使っている世代は、保持数の外でもパッケージを消さない。
-    for generation_name in live_leases(gen_root).await.into_keys() {
-        let path = generations_root
-            .join(&generation_name)
-            .with_extension("json");
-        if let Ok(content) = tokio::fs::read(&path).await
-            && let Ok(manifest) = serde_json::from_slice::<GenerationManifest>(&content)
-        {
-            retained_entries.extend(manifest_entries(&manifest));
-        }
-    }
-    Ok(retained_entries)
-}
-
-/// Fast publication-side check for whether cleanup can have any work. It only
-/// inspects package-directory names and the already loaded retained index; the
-/// expensive bounded leaf cleanup is skipped when every published package is
-/// reachable.
-async fn has_unreachable_packages(
-    gen_root: &Path,
-    retained_entries: &HashSet<Box<[u8]>>,
-) -> io::Result<bool> {
-    for root_name in ["start", "opt"] {
-        let root = gen_root.join(root_name);
-        let Ok(mut entries) = tokio::fs::read_dir(root).await else {
-            continue;
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let prefix = format!("{root_name}/{name}");
-            if !retained_entries.iter().any(|retained| {
-                retained.as_ref() == prefix.as_bytes()
-                    || retained.starts_with(format!("{prefix}/").as_bytes())
-            }) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// R1: 公開済み `gen_root/opt/<id>/ftplugin/` を走査し、登録済み `(ft, id)` 対について
 /// ftplugin ファイル一覧（`opt/<id>/ftplugin/...` = generation root 相対）を構築する。
 /// 戻り値は `ft -> id -> [path]`。走査順は Invariants の ft 順序（exact → suffix → subdir）。
@@ -2164,6 +1869,7 @@ fn push_unique(paths: &mut Vec<String>, p: &str) {
 /// PackPath の象徴となる状態。この構造体に PluginLoaded をインサートしていき、最後に実際のパスを指定して install を行う。
 #[derive(Default)]
 pub struct PackPlan {
+    inputs: Vec<u8>,
     installing: HashSet<Box<[u8]>>,
     files: HashMap<PluginIDStr, Files>,
     ctl: LazyRegistration,
@@ -2173,6 +1879,11 @@ pub struct PackPlan {
 }
 
 impl PackPlan {
+    /// Frozen selection, used to reconstruct untouched plugins during partial updates.
+    pub fn set_inputs(&mut self, inputs: Vec<u8>) {
+        self.inputs = inputs;
+    }
+
     pub fn len(&self) -> usize {
         self.installing.len()
     }
@@ -2251,7 +1962,7 @@ impl PackPlan {
 
     /// PackPlan を指定されたパスにインストールする。パスは Vim の 'packpath' に基づく。
     /// NOTE: インストール後のディレクトリ構成は以下のようになる。
-    /// {packpath}/pack/_gen/opt/{id}/
+    /// {packpath}/opt/{id}/
     pub async fn install(mut self, packpath: &Path) -> io::Result<GenerationPublished> {
         // R1: control マージが self.ctl を消費する前に、on_ft の (ft,id) を取り出す。
         // 公開後に gen_root/opt/<id>/ を走査して ftplugin インデックスを構築する。
@@ -2272,11 +1983,15 @@ impl PackPlan {
                 self.insert(plugin);
             }
         }
-        let gen_root = packpath.join("pack").join("_gen");
-        tokio::fs::create_dir_all(&gen_root).await?;
+        tokio::fs::create_dir_all(packpath).await?;
+        #[cfg(not(windows))]
+        let gen_root = tokio::fs::canonicalize(packpath).await?;
+        #[cfg(windows)]
+        let gen_root = std::path::absolute(packpath)?;
         // Staging is private to this run. The global publication lock is acquired
         // only after all copies and helptags have completed below.
         let Self {
+            inputs,
             installing: _,
             files,
             ctl: _,
@@ -2299,7 +2014,7 @@ impl PackPlan {
             .map(|(id, _)| id.clone())
             .collect();
         control_ids.sort();
-        let init_content = render_init(&control_ids);
+
         let inventory_ftplugin_index = build_ft_index_from_inventories(&files, &ft_pairs);
         let desired_plan = inventory_ftplugin_index.as_ref().map(|ftplugin| {
             GenerationPlan::new(
@@ -2308,20 +2023,13 @@ impl PackPlan {
                 RuntimeManifest {
                     ftplugin: ftplugin.clone(),
                 },
+                &inputs,
             )
         });
         // 全パッケージが既にある場合だけ、既存 generation と比較する。足りない package が
         // あれば ft index は構築不能なので、通常の staging/publish 経路へ進む。
-        if (ft_pairs.is_empty() || desired_plan.is_some() || generation_entries.is_empty())
-            && generation_is_current(
-                &gen_root,
-                &control_ids,
-                &generation_entries,
-                &init_content,
-                packpath,
-                desired_plan.as_ref(),
-            )
-            .await
+        if let Some(plan) = desired_plan.as_ref()
+            && generation_is_current(&gen_root, plan, &inputs).await
         {
             msg(Message::InstallDone);
             return Ok(false);
@@ -2452,18 +2160,16 @@ impl PackPlan {
 
         // Commit window: re-read the winner after private work completed. A
         // concurrent identical run may already have published everything.
-        #[cfg(unix)]
         let _install_lock = acquire_install_lock(&gen_root).await?;
-        if generation_is_current(
-            &gen_root,
+        let plan = GenerationPlan::new(
+            generation_entries,
             &control_ids,
-            &generation_entries,
-            &init_content,
-            packpath,
-            desired_plan.as_ref(),
-        )
-        .await
-        {
+            RuntimeManifest {
+                ftplugin: ftplugin_index,
+            },
+            &inputs,
+        );
+        if generation_is_current(&gen_root, &plan, &inputs).await {
             let _ = tokio::fs::remove_dir_all(&staging).await;
             msg(Message::InstallDone);
             return Ok(false);
@@ -2495,229 +2201,12 @@ impl PackPlan {
             }
         }
 
-        let plan = GenerationPlan::new(
-            generation_entries.clone(),
-            &control_ids,
-            RuntimeManifest {
-                ftplugin: ftplugin_index.clone(),
-            },
-        );
-        let plan_id = plan.id();
-        let manifest = GenerationManifest {
-            version: 2,
-            entries: generation_entries,
-            generation_id: plan_id.clone(),
-            plan: Some(plan),
-            runtime: RuntimeManifest {
-                ftplugin: ftplugin_index,
-            },
-        };
-        let manifest_content = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
-        let publication_name = desired_plan
-            .as_ref()
-            .map(GenerationPlan::id)
-            .unwrap_or_else(|| {
-                control_ids
-                    .first()
-                    .map(ToString::to_string)
-                    .unwrap_or(plan_id)
-            });
-
-        let generations_dir = packpath.join("generations");
-        tokio::fs::create_dir_all(&generations_dir).await?;
-        // Generation metadata is mutable publication state, not package content.
-        // Keep it outside immutable content-addressed opt/<id> directories.
-        if !control_ids.is_empty() {
-            let manifest_path = gen_root
-                .join("generations")
-                .join(&publication_name)
-                .with_extension("json");
-            tokio::fs::create_dir_all(manifest_path.parent().unwrap()).await?;
-            let manifest_tmp = manifest_path.parent().unwrap().join(format!(
-                ".{}.json.tmp-{}",
-                publication_name,
-                STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed)
-            ));
-            crate::rsplug::perf::failpoint("generation_metadata_before")?;
-            crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::GenerationManifestWrite);
-            tokio::fs::write(&manifest_tmp, &manifest_content).await?;
-            tokio::fs::rename(&manifest_tmp, &manifest_path).await?;
-            crate::rsplug::perf::failpoint("generation_metadata_after")?;
-        }
-        if control_ids.is_empty() {
-            // ponytail: no control package to anchor a generation file; fall back to a plain init.lua.
-            // temp 経由の rename で原子置換する。
-            let tmp = packpath.join(".init.lua.swap");
-            crate::rsplug::perf::failpoint("pointer_swap_before")?;
-            crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::InitLuaSwap);
-            tokio::fs::write(&tmp, &init_content).await?;
-            tokio::fs::rename(&tmp, packpath.join("init.lua")).await?;
-            crate::rsplug::perf::failpoint("pointer_swap_after")?;
-        } else {
-            // Each generation's loader lives at generations/<control_id>.lua; init.lua is a
-            // pure symlink to it, so older retained generations stay addressable by name.
-            let gen_path = generations_dir
-                .join(&publication_name)
-                .with_extension("lua");
-            tokio::fs::write(&gen_path, &init_content).await?;
-            // これが唯一のブータビリティ公開点で、これより前の失敗は init.lua → 旧世代のまま
-            // （公開ツリー intact）。
-            crate::rsplug::perf::failpoint("pointer_swap_before")?;
-            crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::InitLuaSwap);
-            point_init_to(packpath, &gen_path).await?;
-            crate::rsplug::perf::failpoint("pointer_swap_after")?;
-        }
-
-        if !control_ids.is_empty() {
-            write_generation_registry(&gen_root, &publication_name).await?;
-            prune_unregistered_generations(&gen_root, packpath).await;
-        }
-
-        #[cfg(unix)]
-        drop(_install_lock);
-
-        let retained_entries = retained_manifest_entries(
-            &gen_root,
-            std::slice::from_ref(&publication_name),
-            &manifest,
-        )
-        .await?;
-
-        let retained_entries = Arc::new(retained_entries);
-        let res = if has_unreachable_packages(&gen_root, retained_entries.as_ref()).await? {
-            let cleanup_semaphore = AdaptiveSemaphore::new();
-            const CLEANUP_WORKERS: usize = 8;
-            let (cleanup_tx, cleanup_rx) =
-                tokio::sync::mpsc::channel::<(PathBuf, Arc<[u8]>)>(CLEANUP_WORKERS * 2);
-            let cleanup_rx = Arc::new(tokio::sync::Mutex::new(cleanup_rx));
-            let cleanup_error = Arc::new(std::sync::Mutex::new(None::<String>));
-            let mut cleanup_tasks = JoinSet::new();
-            for _ in 0..CLEANUP_WORKERS {
-                crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::SpawnedWorker);
-                let cleanup_rx = cleanup_rx.clone();
-                let retained_entries = retained_entries.clone();
-                let cleanup_semaphore = cleanup_semaphore.clone();
-                let cleanup_error = cleanup_error.clone();
-                cleanup_tasks.spawn(async move {
-                    loop {
-                        let Some((path, start_or_opt_key)) = ({
-                            let mut rx = cleanup_rx.lock().await;
-                            rx.recv().await
-                        }) else {
-                            break;
-                        };
-                        let Some(file_name) = path
-                            .file_name()
-                            .map(|name| os_string_to_install_key(name.to_os_string()))
-                        else {
-                            continue;
-                        };
-                        let mut entry_key =
-                            Vec::with_capacity(start_or_opt_key.len() + 1 + file_name.len());
-                        entry_key.extend_from_slice(&start_or_opt_key);
-                        entry_key.push(b'/');
-                        entry_key.extend_from_slice(&file_name);
-                        if retained_entries.contains(entry_key.as_slice()) {
-                            continue;
-                        }
-                        match tokio::fs::symlink_metadata(&path).await {
-                            Ok(meta) if meta.is_dir() => {
-                                let result = async {
-                                    crate::rsplug::perf::failpoint("gc_before")?;
-                                    let permit = cleanup_semaphore.acquire().await;
-                                    let result = tokio::fs::remove_dir_all(&path).await;
-                                    crate::rsplug::perf::incr(
-                                        crate::rsplug::perf::PerfOp::GcDelete,
-                                    );
-                                    permit.finish(result.is_err());
-                                    result
-                                }
-                                .await;
-                                if let Err(error) = result {
-                                    let mut first = cleanup_error.lock().unwrap();
-                                    if first.is_none() {
-                                        *first = Some(error.to_string());
-                                    }
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => {
-                                let mut first = cleanup_error.lock().unwrap();
-                                if first.is_none() {
-                                    *first = Some(error.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Ok::<(), io::Error>(())
-                });
-            }
-            const GC_MAX_CANDIDATES: usize = 4096;
-            const GC_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(100);
-            let gc_deadline = std::time::Instant::now() + GC_MAX_TIME;
-            let mut gc_candidates = 0usize;
-            'gc: for start_or_opt in ["start", "opt"] {
-                let path = gen_root.join(start_or_opt);
-                let start_or_opt_key: Arc<[u8]> = Arc::from(start_or_opt.as_bytes());
-                if let Ok(mut read_dir) = tokio::fs::read_dir(path).await {
-                    while let Some(entry) = read_dir.next_entry().await? {
-                        if gc_candidates >= GC_MAX_CANDIDATES
-                            || std::time::Instant::now() >= gc_deadline
-                        {
-                            break 'gc;
-                        }
-                        gc_candidates += 1;
-                        crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::GcCandidate);
-                        cleanup_tx
-                            .send((entry.path(), Arc::clone(&start_or_opt_key)))
-                            .await
-                            .map_err(|_| io::Error::other("cleanup worker queue closed"))?;
-                    }
-                }
-            }
-            drop(cleanup_tx);
-
-            let res = cleanup_tasks
-                .join_all()
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-                .and(Ok(()));
-            res.and_then(|_| {
-                cleanup_error
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .map_or(Ok(()), |error| Err(io::Error::other(error)))
-            })
-        } else {
-            Ok(())
-        };
-        // Best-effort: drop retained generation loaders whose anchor control package was pruned.
-        if res.is_ok()
-            && let Ok(mut read_dir) = tokio::fs::read_dir(&generations_dir).await
-        {
-            while let Ok(Some(entry)) = read_dir.next_entry().await {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("lua") {
-                    continue;
-                }
-                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !gen_root
-                    .join("generations")
-                    .join(id)
-                    .with_extension("json")
-                    .is_file()
-                {
-                    tokio::fs::remove_file(&path).await.ok();
-                }
-            }
-        }
+        publish_generation(&gen_root, &plan, &inputs, &staging).await?;
+        // Retire directories and collect packages under the same lock: a second
+        // publisher must never race a stale reachability snapshot.
+        collect_generations(&gen_root).await?;
         msg(Message::InstallDone);
-        res.map(|()| true)
+        Ok(true)
     }
 }
 
@@ -2789,163 +2278,15 @@ mod tests {
     }
 
     #[test]
-    fn init_template_packadds_control_packages() {
-        let control_id = b"control-package".plugin_id().as_str();
-        let script = String::from_utf8(render_init(std::slice::from_ref(&control_id))).unwrap();
-
-        // The control id is emitted into the ids table, and each control package is added through
-        // the swappable loader shipped inside it (it is not on 'runtimepath' yet, so loadfile).
-        assert!(
-            script.contains(&format!("\"{control_id}\"")),
-            "control id must appear in the ids table: {script:?}"
-        );
-        assert!(script.contains("local dir = root .. '/pack/_gen/opt/' .. id"));
-        assert!(script.contains("loadfile(dir .. '/lua/_rsplug/loader.lua')"));
-        assert!(script.contains("loader.add(id)"));
-        assert!(!script.contains("packloadall"));
-    }
-
-    #[test]
-    fn init_template_emits_exact_packadd_block() {
-        let a = b"aaaa".plugin_id().as_str();
-        let b = b"bbbb".plugin_id().as_str();
-        let script = String::from_utf8(render_init(&[a.clone(), b.clone()])).unwrap();
-        // locks in the exact ids-table shape; break whitespace here if the template changes.
-        let actual = script
-            .split("vim.opt.packpath:prepend(root)\n\n")
-            .nth(1)
-            .unwrap();
-        let expected = format!("local ids = {{ \"{a}\",\"{b}\", }}\n");
-        assert!(
-            actual.starts_with(&expected),
-            "unexpected init template output: {actual:?}\nexpected prefix: {expected:?}"
-        );
-    }
-
-    #[test]
-    fn init_template_resolves_symlink_and_goes_up_two_levels() {
-        let id = b"gen".plugin_id().as_str();
-        let script = String::from_utf8(render_init(std::slice::from_ref(&id))).unwrap();
-        // init.lua is a symlink into generations/; resolve + :h:h recovers ~/.cache/rsplug
-        // whether loaded through the symlink or directly as a generation file.
-        assert!(
-            script.contains("vim.fn.resolve"),
-            "must resolve the init.lua symlink"
-        );
-        assert!(
-            script.contains(":h:h"),
-            "must go up two levels from generations/<id>.lua"
-        );
-    }
-
-    #[test]
-    fn init_template_empty_control_ids_is_safe_without_rsplug_runtime() {
-        // control_ids が空（プラグイン0件）のとき _rsplug ランタイムモジュールは
-        // 生成されない。init.lua が無条件で require('_rsplug') すると nvim 起動が
-        // クラッシュするため、require/startup ブロックを出力しない。
-        let script = String::from_utf8(render_init::<&str>(&[])).unwrap();
-        assert!(
-            !script.contains("require, '_rsplug'"),
-            "empty control_ids must not require _rsplug: {script:?}"
-        );
-        assert!(
-            !script.contains("rsplug.startup()"),
-            "empty control_ids must not call startup: {script:?}"
-        );
-        assert!(
-            !script.contains("RSPLUG_GENERATION"),
-            "empty control_ids must not emit the generation override block: {script:?}"
-        );
-    }
-
-    #[test]
-    fn init_template_supports_rsplug_generation_override() {
-        let id = b"gen".plugin_id().as_str();
-        let script = String::from_utf8(render_init(std::slice::from_ref(&id))).unwrap();
-        // Reads RSPLUG_GENERATION and hands off to that generation's own loader file
-        // instead of treating the generation ID as a control package ID.
-        assert!(script.contains("vim.env.RSPLUG_GENERATION"));
-        assert!(script.contains("root .. '/generations/' .. generation .. '.lua'"));
-        assert!(script.contains("pcall(dofile, path)"));
-        assert!(!script.contains("ids = { string.lower(requested) }"));
-        // Guards the override id: hex-only and exactly 32 chars (no path traversal).
-        assert!(script.contains("^[0-9a-f]+$"));
-        assert!(script.contains("#generation == 32"));
-        // Confirms the generation file exists before switching to it.
-        assert!(script.contains("vim.fn.filereadable"));
-        // The delegated loader must not re-read the override (older templates misread it).
-        assert!(script.contains("vim.env.RSPLUG_GENERATION = nil"));
-        // Falls back with a warning when the override is unusable.
-        assert!(script.contains("vim.notify"));
-        assert!(script.contains("vim.log.levels.WARN"));
-        // The handoff happens before the loaded guard is set, so the target can run.
-        assert!(
-            script.find("pcall(dofile, path)").unwrap()
-                < script.find("vim.g.rsplug_loaded = true").unwrap()
-        );
-    }
-
-    #[test]
-    fn manifest_entries_are_parsed_from_json_model() {
-        let manifest = GenerationManifest {
-            version: 1,
-            entries: vec![
-                "opt/22222222222222222222222222222222".to_string(),
-                "opt/11111111111111111111111111111111".to_string(),
-            ],
-            ..Default::default()
-        };
-        let parsed = manifest_entries(&manifest);
-
-        assert!(parsed.contains("opt/22222222222222222222222222222222".as_bytes()));
-        assert!(parsed.contains("opt/11111111111111111111111111111111".as_bytes()));
-    }
-
-    // ---- R1: generation manifest v2 + ft index ----
-
-    #[test]
-    fn manifest_v2_roundtrips_runtime_ftplugin() {
-        let manifest = GenerationManifest {
-            version: 2,
-            entries: vec!["opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()],
-            generation_id: String::new(),
-            plan: None,
-            runtime: RuntimeManifest {
-                ftplugin: BTreeMap::from([(
-                    "lua".to_string(),
-                    BTreeMap::from([(
-                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                        vec![
-                            "opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ftplugin/lua.vim".to_string(),
-                            "opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ftplugin/lua/settings.lua"
-                                .to_string(),
-                        ],
-                    )]),
-                )]),
-            },
-        };
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let back: GenerationManifest = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(back.version, 2);
-        let lua = back.runtime.ftplugin.get("lua").unwrap();
-        let paths = lua.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        assert_eq!(
-            paths,
-            &vec![
-                "opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ftplugin/lua.vim".to_string(),
-                "opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ftplugin/lua/settings.lua".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn retained_v1_manifest_deserializes_without_runtime() {
-        // 保持されている v1 manifest には `runtime` が無い。`#[serde(default)]` で空になる。
-        let v1_json = r#"{"version":1,"entries":["opt/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}"#;
-        let parsed: GenerationManifest = serde_json::from_str(v1_json).unwrap();
-        assert_eq!(parsed.version, 1);
-        assert_eq!(parsed.entries, vec!["opt/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]);
-        assert!(parsed.runtime.ftplugin.is_empty());
+    fn init_template_carries_the_root_and_skips_empty_runtime() {
+        let script = String::from_utf8(render_init(Path::new("/a'b"), "42", &[]).unwrap()).unwrap();
+        assert!(script.contains("a'b"));
+        assert!(!script.contains("rsplug.startup()"));
+        let script =
+            String::from_utf8(render_init(Path::new("/root"), "42", &["control".into()]).unwrap())
+                .unwrap();
+        assert!(script.contains("\"control\""));
+        assert!(script.contains("rsplug.startup()"));
     }
 
     #[test]
@@ -2961,11 +2302,13 @@ mod tests {
             vec![format!("opt/{id}")],
             std::slice::from_ref(&id),
             runtime.clone(),
+            &[],
         );
         let second = GenerationPlan::new(
             vec![format!("opt/{id}")],
             std::slice::from_ref(&id),
             runtime,
+            &[],
         );
         assert_eq!(first, second);
         assert_eq!(first.id(), second.id());
@@ -2973,6 +2316,7 @@ mod tests {
             vec![format!("opt/{id}")],
             std::slice::from_ref(&id),
             RuntimeManifest::default(),
+            &[],
         );
         assert_ne!(first.id(), changed.id());
     }
@@ -3709,10 +3053,7 @@ mod tests {
         state.install(&packpath).await.unwrap();
 
         assert!(
-            !packpath
-                .join("pack/_gen/opt")
-                .join(plugin_id.as_str())
-                .exists(),
+            !packpath.join("opt").join(plugin_id.as_str()).exists(),
             "dotgit-missing plugin must not be copied into pack"
         );
 
@@ -3856,10 +3197,7 @@ mod tests {
         state.insert(loaded);
         state.install(&packpath).await.unwrap();
 
-        let git_dir = packpath
-            .join("pack/_gen/opt")
-            .join(plugin_id.as_str())
-            .join(".git");
+        let git_dir = packpath.join("opt").join(plugin_id.as_str()).join(".git");
         assert!(git_dir.is_dir(), ".git must be copied into pack for dotgit");
         assert_eq!(
             std::fs::read(git_dir.join("HEAD")).unwrap(),
@@ -3905,7 +3243,7 @@ mod tests {
         state.insert(loaded);
         state.install(&packpath).await.unwrap();
 
-        let pkg = packpath.join("pack/_gen/opt").join(plugin_id.as_str());
+        let pkg = packpath.join("opt").join(plugin_id.as_str());
         // ディレクトリエントリ（lua）は clone_dir で中身ごと copy される
         assert_eq!(
             std::fs::read(pkg.join("lua/mymod/init.lua")).unwrap(),
@@ -4007,7 +3345,7 @@ mod tests {
         state.insert(merged);
         state.install(&packpath).await.unwrap();
 
-        let pkg = packpath.join("pack/_gen/opt").join(plugin_id.as_str());
+        let pkg = packpath.join("opt").join(plugin_id.as_str());
         assert_eq!(
             std::fs::read(pkg.join("lua/a.lua")).unwrap(),
             b"-- a\n",
@@ -4236,7 +3574,7 @@ mod tests {
         synth(HowToPlaceFiles::CopyEachFile(files))
     }
 
-    /// `pack/_gen/` 配下に `.staging-*` が残っていないか。
+    /// `` 配下に `.staging-*` が残っていないか。
     fn no_staging_dirs(gen_root: &Path) -> bool {
         let Ok(mut rd) = std::fs::read_dir(gen_root) else {
             return true;
@@ -4256,7 +3594,7 @@ mod tests {
     async fn install_reuses_existing_package_and_leaves_no_staging() {
         let dir = tempfile::tempdir().unwrap();
         let packpath = dir.path().to_path_buf();
-        let genpath = packpath.join("pack/_gen");
+        let genpath = packpath.clone();
         let snap_root = dir.path().join("snap");
         std::fs::create_dir_all(snap_root.join("plugin")).unwrap();
         std::fs::write(snap_root.join("plugin/a.lua"), b"-- a\n").unwrap();
@@ -4268,10 +3606,7 @@ mod tests {
         let mut state = PackPlan::new();
         state.insert(plugin);
         state.install(&packpath).await.unwrap();
-        let opt_a = packpath
-            .join("pack/_gen/opt")
-            .join(&id)
-            .join("plugin/a.lua");
+        let opt_a = packpath.join("opt").join(&id).join("plugin/a.lua");
         assert_eq!(std::fs::read(&opt_a).unwrap(), b"-- a\n");
 
         // snapshot ソースを書き換えても、2回目は既存 opt/<id> を再利用（copy skip）するので
@@ -4359,7 +3694,7 @@ mod tests {
         assert!(left.is_ok() && right.is_ok());
         assert_eq!(left.unwrap() as u8 + right.unwrap() as u8, 1);
         assert!(packpath.join("init.lua").exists());
-        assert!(no_staging_dirs(&packpath.join("pack/_gen")));
+        assert!(no_staging_dirs(&packpath.to_path_buf()));
         assert!(
             crate::rsplug::perf::PerfGuard::count(
                 crate::rsplug::perf::PerfOp::PublicationLockWaitMicros
@@ -4408,9 +3743,7 @@ mod tests {
         let (left, right) = tokio::join!(first.install(&packpath), second.install(&packpath));
         assert!(left.is_ok() && right.is_ok());
         assert!(packpath.join("init.lua").exists());
-        let mut opt_entries = tokio::fs::read_dir(packpath.join("pack/_gen/opt"))
-            .await
-            .unwrap();
+        let mut opt_entries = tokio::fs::read_dir(packpath.join("opt")).await.unwrap();
         assert!(opt_entries.next_entry().await.unwrap().is_some());
         assert!(
             tokio::fs::read_dir(packpath.join("generations"))
@@ -4421,7 +3754,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(no_staging_dirs(&packpath.join("pack/_gen")));
+        assert!(no_staging_dirs(&packpath.to_path_buf()));
     }
 
     #[tokio::test]
@@ -4492,7 +3825,7 @@ mod tests {
                 .unwrap(),
             before
         );
-        assert!(!dir.path().join("pack/_gen/.staging-none").exists());
+        assert!(!dir.path().join(".staging-none").exists());
     }
 
     /// install 入口で前回クラッシュの `.staging-*` 残骸が掃除される。
@@ -4500,7 +3833,7 @@ mod tests {
     async fn install_cleans_stale_staging_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let packpath = dir.path().to_path_buf();
-        let genpath = packpath.join("pack/_gen");
+        let genpath = packpath.clone();
         std::fs::create_dir_all(genpath.join(".staging-leftover/opt")).unwrap();
         std::fs::write(genpath.join(".staging-leftover/opt/junk"), b"x").unwrap();
         // An explicitly dead owner is reclaimable immediately; an unleased
@@ -4533,7 +3866,7 @@ mod tests {
         let mut state = PackPlan::new();
         state.insert(plugin_a);
         state.install(&packpath).await.unwrap();
-        let opt_a = packpath.join("pack/_gen/opt").join(&id_a);
+        let opt_a = packpath.join("opt").join(&id_a);
         assert!(opt_a.is_dir(), "A must be published");
 
         // 2回目: B を staged copy するがコピー元を削除し ENOENT 失敗を起こす。

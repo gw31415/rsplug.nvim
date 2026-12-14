@@ -118,7 +118,9 @@ Synopsis:
     rsplug [OPTIONS] <CONFIG_FILES>...
     rsplug --watch [OPTIONS] <CONFIG_FILES>...
     rsplug --list-generations
-    rsplug --switch-generation <ID>
+    rsplug --switch-generation <ID_OR_ALIAS>
+    rsplug --alias <NAME[=ID_OR_ALIAS]>
+    rsplug --unalias <NAME>
 <
 
 Options:
@@ -150,7 +152,10 @@ Options:
         Print the retained generations, newest first, and exit.  See
         |rsplug-generations|.
 
-    --switch-generation <ID>
+    --alias <NAME[=ID_OR_ALIAS]> / --unalias <NAME>
+        Pin or unpin a generation without switching. See |rsplug-generations|.
+
+    --switch-generation <ID_OR_ALIAS>
         Point `init.lua` at the retained generation whose ID (or unique ID
         prefix) is `<ID>`, and exit.  Neovim uses it from the next start.
 
@@ -206,9 +211,9 @@ Default locations:
 
     application root  ~/.cache/rsplug/
     repositories      ~/.cache/rsplug/repos/
-    pack output       ~/.cache/rsplug/pack/_gen/
+    pack output       ~/.cache/rsplug/opt/
     bootstrap         ~/.cache/rsplug/init.lua
-    generations       ~/.cache/rsplug/pack/_gen/generations/
+    generations       ~/.cache/rsplug/generations/
     lock file         ~/.cache/rsplug/rsplug.lock.json
 
 The application root is fixed by the current binary.  `--lockfile` changes
@@ -783,24 +788,26 @@ path, subject to the locked revision.
 The generated pack uses this layout:
 >
     ~/.cache/rsplug/
-      init.lua -> generations/<generation-id>.lua
-      generations/<generation-id>.lua
-      pack/_gen/opt/<package-id>/...
+      init.lua -> generations/<id>/init.lua
+      aliases/<name> -> ../generations/<id>
+      generations/<id>/init.lua
+      generations/<id>/manifest.json
+      generations/<id>/inputs.json
+      generations/<id>/pack/_gen/opt/<package-id> -> shared package
+      opt/<package-id>/...
+      registry.json
 <
 
-The control package contains the generated `_rsplug` runtime, trigger handlers,
-hook modules, and this help file at `doc/rsplug.txt`.  `init.lua` prepends the
-application root to 'packpath', loads the selected control package, and calls
-its startup routine.  If no control package is needed, a plain `init.lua` is
-written instead.
+The loader prepends the generation directory to 'packpath' and starts its
+control package if present. Installations with no plugins use the same layout.
 
 Publication is atomic.  rsplug builds each new generation under a private
-staging directory `pack/_gen/.staging-*` and never modifies the published
+staging directory `.staging-*` and never modifies the published
 `opt/` while copying.  Only after all packages, manifests, and the loader are
 written does it `rename` the new packages into `opt/` and swap `init.lua` via a
 temp-symlink `rename`.  A failure before that swap leaves the previous
 generation bootable.  The lockfile is written only after publication succeeds.
-On Unix a `flock` on `pack/_gen/.lock` serializes concurrent invocations.
+On Unix a `flock` on `.lock` serializes concurrent invocations.
 
 Package IDs are deterministic hashes of package identity and contents.  An
 absolute cache path is not part of repository package identity, so moving the
@@ -846,46 +853,25 @@ normal repository file collisions remain conflicts for merging.
 
 8.3 Generations and cleanup                                  *rsplug-generations*
 
-The content-addressed hash of the complete generation plan is the generation
-ID.  Its loader is stored at `generations/<generation-id>.lua`, and `init.lua`
-is a symlink to that loader.  The loader's control manifest lists the
-`pack/_gen/opt/` entries it references.
+Each generation has its own `generations/<id>/init.lua`.  The cache-level
+`init.lua` points to the default.  Load it with dofile() or add the pattern
+`~/.cache/?.lua` (expand ~ first) to package.path and require('rsplug.init').
+For a specific ID use require('rsplug.generations.' .. id .. '.init').
+Both return a table with id, root (cache root) and dir (absolute generation
+directory).  Outside Neovim or with 'loadplugins' off no plugins are loaded.
+Another generation cannot replace the one already running.
 
-During installation rsplug retains entries referenced by the current and the
-previous generation manifests, up to 64 generations in total.  A generation
-that a running Neovim was started with is also retained, even outside those
-64: on Unix the loader writes a lease `pack/_gen/leases/<generation-id>/<pid>.json`
-at startup and removes it on |VimLeavePre|.  Leases whose process is gone on
-the same host are cleaned up by the next install; leases from another host are
-kept.  Publishing a new generation therefore never breaks lazy loading or
-filetype plugins in a Neovim that is already running.  Unreferenced
-package directories are removed from generated `start/` and `opt/` output.  Generation loader files
-whose control package has been removed are also deleted.  Cleanup is best
-effort after a successful install; a current/retained generation is not
-removed merely because a newer generation was created.  The retained
-generation list is stored in `pack/_gen/generations/registry.json`; the
-manifest and loader of a generation that drops out of it are deleted, so only
-retained generations can be selected.  Older
-installations without this registry are treated as a cache-migration case and
-are rebuilt or conservatively retained as needed.  If the desired generation
-metadata and referenced packages are already intact, refresh is a no-op (no
-package copy or helptags process).
+`rsplug --list-generations` shows the default (*), aliases and lease counts.
+`rsplug --alias stable` pins the default.  `--alias NAME=ID` names another
+generation by ID, unique ID prefix or alias.  Choose a lowercase ASCII name
+starting with a letter, up to 64 letters, digits, - or _; all-hex names are
+reserved.  Remove the alias with `--unalias NAME` before reassigning it.
+`--switch-generation ID` accepts the same references and changes the default
+for future Neovim processes.  A normal sync publishes the configured plan.
 
-Switching generations:
-
-`rsplug --list-generations` prints the retained generations, newest first.
-The one `init.lua` currently points to is marked with `*`; a generation whose
-packages are gone is marked as missing packages, and one used by running
-Neovim processes shows how many.
-
-`rsplug --switch-generation <ID>` points `init.lua` at a retained generation.
-`<ID>` is a generation ID or a unique prefix of one.  The loader is re-rendered
-with the current template, nothing is copied, and the switched generation
-becomes the newest registry entry.  Restart Neovim to use it.  The next normal
-`rsplug` run publishes the generation built from the configuration again.
-
-To try a retained generation for one Neovim process without switching, set
-`RSPLUG_GENERATION` (|rsplug-environment|).
+`registry.json` retains 64 recent generations.  Aliases and live Unix leases
+in `leases/<id>/` retain additional generations.  On publication, unreferenced
+directories and packages are collected together.  A clean refresh is a no-op.
 
 8.4 Watching for changes                                       *rsplug-watch*
 
@@ -893,7 +879,7 @@ To try a retained generation for one Neovim process without switching, set
 second, and runs rsplug again with the same options (without `--watch`) after
 they change and settle.  It also runs once at startup.  A failed rebuild is
 logged to stderr and retried only after the next change.  On Unix only one
-`--watch` runs at a time (`flock` on `pack/_gen/.watch.lock`); another one
+`--watch` runs at a time (`flock` on `.watch.lock`); another one
 exits immediately with status 0.  It is meant to be registered as a service,
 for example a systemd user unit:
 >
@@ -939,12 +925,9 @@ require('rsplug').watch({cb})
 
 `RSPLUG_GENERATION`:
 
-    Optional 32-character hexadecimal generation ID read by the generated
-    bootstrap.  If it names an existing `generations/<id>.lua`, the bootstrap
-    hands off to that loader instead of the default current generation.  The
-    variable is cleared while the selected loader runs and restored after.
-    Invalid, missing, or pruned IDs produce a warning and fall back to the
-    default.
+    A full 32-character hexadecimal ID or alias selects a generation for
+    this process only. Invalid or missing references use the default, with
+    a warning in Neovim. Empty means unset.
 
 ==============================================================================
 10. Errors and troubleshooting                              *rsplug-troubleshooting*

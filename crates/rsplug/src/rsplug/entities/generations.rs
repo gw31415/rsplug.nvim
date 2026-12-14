@@ -1,28 +1,237 @@
-//! 保持されている世代の一覧と切り替え。
-//!
-//! 各世代の loader は `generations/<世代ID>.lua` にあり、`init.lua` はその1つへの
-//! symlink。切り替えは symlink の付け替えと registry の先頭移動だけで、パッケージは
-//! コピーしない。
-
+//! The default entry is the only publication pointer. A generation owns
+//! its plan, frozen inputs, loader and a view of its immutable packages.
 use super::*;
+use crate::rsplug::perf::{self, PerfOp};
+use tokio::fs;
 
-/// registry に残っている世代1件。
+const RETAIN_GENERATIONS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationInfo {
     pub id: String,
-    /// `init.lua` が現在この世代を指している。
     pub current: bool,
-    /// 世代が参照するパッケージ数。
     pub packages: usize,
-    /// loader の最終更新時刻（publish または切り替えの時刻）。
     pub published: Option<std::time::SystemTime>,
-    /// loader と全パッケージが揃っていて起動できる。
     pub bootable: bool,
-    /// この世代で起動中の Neovim の数（生きているリースの数）。
     pub in_use: usize,
+    pub aliases: Vec<String>,
 }
 
-/// 起動中の Neovim が `pack/_gen/leases/<世代ID>/<pid>.json` に置くリース。
+pub(super) fn is_generation_name(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_alias(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn generation(id: &str) -> PathBuf {
+    Path::new("generations").join(id)
+}
+
+fn bad(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+async fn current(root: &Path) -> io::Result<Option<String>> {
+    let link = match fs::read_link(root.join("init.lua")).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let id = link
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        .filter(|id| is_generation_name(id) && link == generation(id).join("init.lua"))
+        .ok_or_else(|| bad("invalid rsplug generation pointer; rebuild the cache"))?;
+    Ok(Some(id.to_owned()))
+}
+
+async fn plan_at(root: &Path, id: &str) -> io::Result<GenerationPlan> {
+    let bytes = fs::read(root.join(generation(id)).join("manifest.json")).await?;
+    let plan: GenerationPlan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if plan.id() != id {
+        return Err(bad(format!("invalid generation manifest for {id}")));
+    }
+    Ok(plan)
+}
+
+pub async fn current_inputs(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(id) = current(root).await? else {
+        return Ok(None);
+    };
+    let inputs = fs::read(root.join(generation(&id)).join("inputs.json")).await?;
+    if crate::rsplug::util::hash::digest_hash_hex_string(&inputs)
+        != plan_at(root, &id).await?.inputs_hash
+    {
+        return Err(bad(format!("invalid selection for generation {id}")));
+    }
+    Ok(Some(inputs))
+}
+
+async fn registry(root: &Path) -> io::Result<Vec<String>> {
+    let data = match fs::read(root.join("registry.json")).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let ids: Vec<String> = serde_json::from_slice(&data).map_err(io::Error::other)?;
+    if ids.iter().any(|id| !is_generation_name(id)) {
+        return Err(bad("invalid generation registry"));
+    }
+    Ok(ids)
+}
+
+async fn aliases(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut names = BTreeMap::new();
+    let mut entries = match fs::read_dir(root.join("aliases")).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(names),
+        other => other?,
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| bad("invalid alias"))?;
+        if !valid_alias(&name) {
+            return Err(bad(format!("invalid alias {name:?}")));
+        }
+        let link = fs::read_link(entry.path()).await?;
+        let id = link
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|id| is_generation_name(id) && link == Path::new("..").join(generation(id)))
+            .ok_or_else(|| bad(format!("invalid generation alias {name}")))?;
+        names.insert(name, id.to_string());
+    }
+    Ok(names)
+}
+
+#[cfg(unix)]
+use fs::symlink as link_dir;
+#[cfg(windows)]
+use fs::symlink_dir as link_dir;
+
+async fn activate(root: &Path, id: &str) -> io::Result<()> {
+    let mut ids = registry(root).await?;
+    ids.retain(|other| other != id);
+    ids.insert(0, id.to_string());
+    ids.truncate(RETAIN_GENERATIONS);
+    let tmp = root.join(".init.lua.swap");
+    let _ = fs::remove_file(&tmp).await;
+    symlink_file(generation(id).join("init.lua"), &tmp).await?;
+    // Never emulate replacement by unlinking the old entry, even on Windows.
+    perf::failpoint("pointer_swap_before")?;
+    perf::incr(PerfOp::InitLuaSwap);
+    fs::rename(&tmp, root.join("init.lua")).await?;
+    perf::failpoint("pointer_swap_after")?;
+    let tmp = root.join(".registry.swap");
+    perf::incr(PerfOp::GenerationRegistryWrite);
+    fs::write(&tmp, serde_json::to_vec(&ids).map_err(io::Error::other)?).await?;
+    fs::rename(tmp, root.join("registry.json")).await
+}
+
+async fn valid_packages(root: &Path, id: &str, plan: &GenerationPlan) -> bool {
+    let view = root.join(generation(id)).join("pack/_gen");
+    for entry in &plan.entries {
+        if !fs::symlink_metadata(root.join(entry))
+            .await
+            .is_ok_and(|m| m.is_dir())
+            || !fs::read_link(view.join(entry))
+                .await
+                .is_ok_and(|p| p == package_target(entry))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// generations/<id>/pack/_gen/opt/<package> -> <root>/opt/<package>.
+fn package_target(entry: &str) -> PathBuf {
+    Path::new("../../../../..").join(entry)
+}
+
+pub(super) async fn generation_is_current(
+    root: &Path,
+    plan: &GenerationPlan,
+    inputs: &[u8],
+) -> bool {
+    let id = plan.id();
+    let dir = root.join(generation(&id));
+    current(root).await.ok().flatten().as_ref() == Some(&id)
+        && registry(root)
+            .await
+            .is_ok_and(|ids| ids.first() == Some(&id))
+        && plan_at(root, &id).await.is_ok_and(|saved| saved == *plan)
+        && fs::read(dir.join("inputs.json"))
+            .await
+            .is_ok_and(|saved| saved == inputs)
+        && fs::read(dir.join("init.lua")).await.is_ok_and(|saved| {
+            render_init(root, &id, &plan.control_ids).is_ok_and(|lua| lua == saved)
+        })
+        && valid_packages(root, &id, plan).await
+}
+
+pub(super) async fn publish_generation(
+    root: &Path,
+    plan: &GenerationPlan,
+    inputs: &[u8],
+    staging: &Path,
+) -> io::Result<()> {
+    let id = plan.id();
+    let staged = staging.join("generation");
+    let dir = root.join(generation(&id));
+    let view = staged.join("pack/_gen");
+    fs::create_dir_all(view.join("opt")).await?;
+    for entry in &plan.entries {
+        if !fs::symlink_metadata(root.join(entry)).await?.is_dir() {
+            return Err(bad(format!("incomplete package {entry}")));
+        }
+        link_dir(package_target(entry), view.join(entry)).await?;
+    }
+
+    perf::failpoint("generation_metadata_before")?;
+    perf::incr(PerfOp::GenerationManifestWrite);
+    fs::write(
+        staged.join("manifest.json"),
+        serde_json::to_vec(plan).map_err(io::Error::other)?,
+    )
+    .await?;
+    fs::write(staged.join("inputs.json"), inputs).await?;
+    fs::write(
+        staged.join("init.lua"),
+        render_init(root, &id, &plan.control_ids)?,
+    )
+    .await?;
+    perf::failpoint("generation_metadata_after")?;
+    fs::create_dir_all(root.join("generations")).await?;
+    if fs::try_exists(&dir).await? {
+        // A retained generation can be selected again. Restore missing pieces
+        // without ever truncating an entrypoint visible to another process.
+        fs::create_dir_all(dir.join("pack/_gen/opt")).await?;
+        for entry in &plan.entries {
+            let dest = dir.join("pack/_gen").join(entry);
+            if fs::read_link(&dest).await.ok() != Some(package_target(entry)) {
+                fs::rename(view.join(entry), dest).await?;
+            }
+        }
+        for name in ["manifest.json", "inputs.json", "init.lua"] {
+            let dest = dir.join(name);
+            if fs::read(&dest).await.ok() != Some(fs::read(staged.join(name)).await?) {
+                fs::rename(staged.join(name), dest).await?;
+            }
+        }
+    } else {
+        fs::rename(&staged, &dir).await?;
+    }
+    activate(root, &id).await
+}
+/// 起動中の Neovim が `leases/<世代ID>/<pid>.json` に置くリース。
 /// 世代の loader が起動時に書き、`VimLeavePre` で消す。
 #[derive(Deserialize)]
 struct Lease {
@@ -65,23 +274,28 @@ fn lease_is_live(lease: &Lease, host: &str) -> bool {
 
 /// 生きているリースを世代ごとに数える。死んだ pid のリースと空になったディレクトリは
 /// ここで消す。リースは unix でのみ書かれる。
-pub(super) async fn live_leases(gen_root: &Path) -> BTreeMap<String, usize> {
+async fn live_leases(gen_root: &Path) -> io::Result<BTreeMap<String, usize>> {
     let mut live = BTreeMap::new();
     #[cfg(unix)]
     {
         let host = hostname();
-        let Ok(mut generations) = tokio::fs::read_dir(gen_root.join("leases")).await else {
-            return live;
+        let mut generations = match fs::read_dir(gen_root.join("leases")).await {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(live),
+            other => other?,
         };
-        while let Ok(Some(generation)) = generations.next_entry().await {
-            let Some(id) = generation.file_name().to_str().map(str::to_owned) else {
+        while let Some(generation) = generations.next_entry().await? {
+            let Ok(id) = generation.file_name().into_string() else {
                 continue;
             };
-            let Ok(mut leases) = tokio::fs::read_dir(generation.path()).await else {
+            if !is_generation_name(&id) || !generation.file_type().await?.is_dir() {
                 continue;
+            }
+            let mut leases = match fs::read_dir(generation.path()).await {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
             };
             let mut count = 0;
-            while let Ok(Some(entry)) = leases.next_entry().await {
+            while let Some(entry) = leases.next_entry().await? {
                 let path = entry.path();
                 let live = match tokio::fs::read(&path).await {
                     Ok(content) => match serde_json::from_slice::<Lease>(&content) {
@@ -92,9 +306,10 @@ pub(super) async fn live_leases(gen_root: &Path) -> BTreeMap<String, usize> {
                             .ok()
                             .and_then(|metadata| metadata.modified().ok())
                             .and_then(|modified| modified.elapsed().ok())
-                            .is_some_and(|age| age < UNREADABLE_LEASE_GRACE),
+                            .is_none_or(|age| age < UNREADABLE_LEASE_GRACE),
                     },
-                    Err(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
                 };
                 if live {
                     count += 1;
@@ -104,460 +319,337 @@ pub(super) async fn live_leases(gen_root: &Path) -> BTreeMap<String, usize> {
             }
             if count == 0 {
                 tokio::fs::remove_dir(generation.path()).await.ok();
-            } else if is_generation_name(&id) {
+            } else {
                 live.insert(id, count);
             }
         }
     }
     #[cfg(not(unix))]
     let _ = gen_root;
-    live
+    Ok(live)
 }
 
-async fn current_generation(packpath: &Path) -> Option<String> {
-    let target = tokio::fs::read_link(packpath.join("init.lua")).await.ok()?;
-    target.file_stem()?.to_str().map(str::to_owned)
+#[derive(Default)]
+struct Retained {
+    ids: Vec<String>,
+    aliases: BTreeMap<String, String>,
+    leases: BTreeMap<String, usize>,
+    current: Option<String>,
 }
 
-async fn read_manifest(gen_root: &Path, id: &str) -> Option<GenerationManifest> {
-    let path = gen_root.join("generations").join(id).with_extension("json");
-    let content = tokio::fs::read(path).await.ok()?;
-    serde_json::from_slice(&content).ok()
-}
-
-async fn generation_info(
-    packpath: &Path,
-    gen_root: &Path,
-    id: &str,
-    manifest: &GenerationManifest,
-    current: Option<&str>,
-    in_use: usize,
-) -> GenerationInfo {
-    let loader = packpath.join("generations").join(id).with_extension("lua");
-    let published = tokio::fs::metadata(&loader)
-        .await
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    let mut bootable = tokio::fs::metadata(&loader)
-        .await
-        .is_ok_and(|metadata| metadata.is_file());
-    for entry in &manifest.entries {
-        if !bootable {
-            break;
+impl Retained {
+    async fn read(root: &Path) -> io::Result<Self> {
+        let current = current(root).await?;
+        let aliases = aliases(root).await?;
+        let leases = live_leases(root).await?;
+        let mut ids = registry(root).await?;
+        for id in current.iter().chain(aliases.values()).chain(leases.keys()) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
         }
-        bootable = tokio::fs::metadata(gen_root.join(entry))
-            .await
-            .is_ok_and(|metadata| metadata.is_dir());
+        Ok(Self {
+            ids,
+            aliases,
+            leases,
+            current,
+        })
     }
-    GenerationInfo {
-        id: id.to_string(),
-        current: current == Some(id),
-        packages: manifest.entries.len(),
-        published,
-        bootable,
-        in_use,
-    }
-}
 
-/// 保持されている世代を新しい順に返す。registry から外れていても起動中の Neovim が
-/// 使っている世代は保持されているので、registry の後ろに足す。
-pub async fn list_generations(packpath: &Path) -> io::Result<Vec<GenerationInfo>> {
-    let gen_root = packpath.join("pack").join("_gen");
-    let current = current_generation(packpath).await;
-    let mut leases = live_leases(&gen_root).await;
-    let registry = read_generation_registry(&gen_root).await;
-    let mut ids: Vec<String> = registry
-        .into_iter()
-        .filter(|id| is_generation_name(id))
-        .collect();
-    for id in leases.keys() {
-        if !ids.contains(id) {
-            ids.push(id.clone());
+    fn resolve(&self, query: &str) -> io::Result<String> {
+        let query = query.to_ascii_lowercase();
+        if let Some(id) = self.aliases.get(&query) {
+            return Ok(id.clone());
         }
-    }
-    let mut generations = Vec::new();
-    for id in ids {
-        if let Some(manifest) = read_manifest(&gen_root, &id).await {
-            let in_use = leases.remove(&id).unwrap_or(0);
-            generations.push(
-                generation_info(
-                    packpath,
-                    &gen_root,
-                    &id,
-                    &manifest,
-                    current.as_deref(),
-                    in_use,
-                )
-                .await,
-            );
-        }
-    }
-    Ok(generations)
-}
-
-/// `query`（世代IDまたはその一意な先頭部分）に一致する保持世代へ `init.lua` を切り替える。
-///
-/// 切り替えた世代は registry の先頭に移り、以後の publish でも保持される。設定から
-/// 生成される世代へ戻すには通常どおり `rsplug` を実行する。
-pub async fn switch_generation(packpath: &Path, query: &str) -> io::Result<GenerationInfo> {
-    let query = query.to_ascii_lowercase();
-    if query.is_empty() || query.len() > 32 || !query.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid generation ID {query:?}: expected up to 32 hexadecimal characters"),
-        ));
-    }
-    let gen_root = packpath.join("pack").join("_gen");
-    tokio::fs::create_dir_all(&gen_root).await?;
-    #[cfg(unix)]
-    let _install_lock = acquire_install_lock(&gen_root).await?;
-
-    let candidates: Vec<String> = read_generation_registry(&gen_root)
-        .await
-        .into_iter()
-        .filter(|id| is_generation_name(id) && id.starts_with(&query))
-        .collect();
-    let id = match candidates.as_slice() {
-        [id] => id.clone(),
-        [] => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "no retained generation matches {query:?}; see `rsplug --list-generations`"
-                ),
-            ));
-        }
-        _ => {
+        if !valid_alias(&query)
+            && (query.is_empty()
+                || query.len() > 32
+                || !query.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "generation ID {query:?} is ambiguous: {}",
-                    candidates.join(", ")
-                ),
+                format!("invalid generation ID or alias {query:?}"),
             ));
         }
-    };
-    let Some(manifest) = read_manifest(&gen_root, &id).await else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("generation {id} has no readable manifest"),
-        ));
-    };
-
-    let loader = packpath.join("generations").join(&id).with_extension("lua");
-    // 世代 loader を現在のテンプレートで描き直す。古い rsplug が書いた loader は
-    // RSPLUG_GENERATION を誤解釈するため、切り替えを機に更新しておく。plan を持たない
-    // 古い manifest は control ID が分からないので既存の loader をそのまま使う。
-    if let Some(plan) = &manifest.plan {
-        let tmp = loader.with_extension(format!(
-            "lua.tmp-{}",
-            STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed)
-        ));
-        tokio::fs::write(&tmp, render_init(&plan.control_ids)).await?;
-        tokio::fs::rename(&tmp, &loader).await?;
+        let mut matches = self.ids.iter().filter(|id| id.starts_with(&query));
+        let first = matches.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no retained generation matches {query:?}; see --list-generations"),
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ambiguous generation ID {query:?}"),
+            ));
+        }
+        Ok(first.clone())
     }
 
-    let in_use = live_leases(&gen_root).await.remove(&id).unwrap_or(0);
-    let info = generation_info(packpath, &gen_root, &id, &manifest, Some(&id), in_use).await;
+    async fn info(&self, root: &Path, id: &str) -> io::Result<GenerationInfo> {
+        let plan = plan_at(root, id).await?;
+        let entry = root.join(generation(id)).join("init.lua");
+        let published = fs::metadata(&entry)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let bootable = fs::read(entry).await.is_ok_and(|s| !s.is_empty())
+            && valid_packages(root, id, &plan).await;
+        Ok(GenerationInfo {
+            id: id.to_owned(),
+            current: self.current.as_deref() == Some(id),
+            packages: plan.entries.len(),
+            bootable,
+            published,
+            in_use: self.leases.get(id).copied().unwrap_or(0),
+            aliases: self
+                .aliases
+                .iter()
+                .filter(|(_, target)| target.as_str() == id)
+                .map(|(name, _)| name.clone())
+                .collect(),
+        })
+    }
+}
+
+pub async fn list_generations(root: &Path) -> io::Result<Vec<GenerationInfo>> {
+    let retained = Retained::read(root).await?;
+    let mut infos = Vec::new();
+    for id in &retained.ids {
+        infos.push(retained.info(root, id).await?);
+    }
+    Ok(infos)
+}
+
+pub async fn switch_generation(root: &Path, query: &str) -> io::Result<GenerationInfo> {
+    let _guard = acquire_install_lock(root).await?;
+    let retained = Retained::read(root).await?;
+    let id = retained.resolve(query)?;
+    let mut info = retained.info(root, &id).await?;
     if !info.bootable {
+        return Err(bad(format!("generation {id} cannot be booted")));
+    }
+    activate(root, &id).await?;
+    info.current = true;
+    Ok(info)
+}
+
+fn alias_path(root: &Path, name: &str) -> io::Result<PathBuf> {
+    if !valid_alias(name) {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("generation {id} is missing packages and cannot be booted"),
+            io::ErrorKind::InvalidInput,
+            "aliases must start with a lowercase letter, contain only a-z, 0-9, '-' or '_', be at most 64 characters, and not be all hex",
         ));
     }
-    point_init_to(packpath, &loader).await?;
-    write_generation_registry(&gen_root, &id).await?;
-    Ok(info)
+    Ok(root.join("aliases").join(name))
+}
+
+pub async fn set_alias(root: &Path, name: &str, query: Option<&str>) -> io::Result<String> {
+    let path = alias_path(root, name)?;
+    let _guard = acquire_install_lock(root).await?;
+    let retained = Retained::read(root).await?;
+    let id = match query {
+        Some(query) => retained.resolve(query)?,
+        None => retained
+            .current
+            .clone()
+            .ok_or_else(|| bad("no current generation"))?,
+    };
+    if !retained.info(root, &id).await?.bootable {
+        return Err(bad(format!("generation {id} cannot be booted")));
+    }
+    if let Some(prev) = retained.aliases.get(name) {
+        if prev == &id {
+            return Ok(id);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("alias {name} already points to {prev}; remove it with --unalias first"),
+        ));
+    }
+    fs::create_dir_all(root.join("aliases")).await?;
+    link_dir(Path::new("..").join(generation(&id)), path).await?;
+    Ok(id)
+}
+
+pub async fn remove_alias(root: &Path, name: &str) -> io::Result<()> {
+    let path = alias_path(root, name)?;
+    let _guard = acquire_install_lock(root).await?;
+    if !fs::symlink_metadata(&path).await?.is_symlink() {
+        return Err(bad("refusing to remove a non-link alias"));
+    }
+    #[cfg(unix)]
+    fs::remove_file(path).await?;
+    #[cfg(windows)]
+    fs::remove_dir(path).await?;
+    Ok(())
+}
+
+/// One reachability calculation for both generation views and the package store.
+/// If a protected manifest cannot be read, do not guess which packages to delete.
+pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
+    let kept = Retained::read(root).await?;
+    let mut packages = HashSet::new();
+    for id in &kept.ids {
+        let plan = plan_at(root, id).await?;
+        perf::incr(PerfOp::RetentionManifestRead);
+        packages.extend(plan.entries);
+    }
+    let mut dirs = fs::read_dir(root.join("generations")).await?;
+    while let Some(dir) = dirs.next_entry().await? {
+        let Ok(id) = dir.file_name().into_string() else {
+            continue;
+        };
+        if is_generation_name(&id) && !kept.ids.contains(&id) && dir.file_type().await?.is_dir() {
+            fs::remove_dir_all(dir.path()).await?;
+        }
+    }
+    let mut store = fs::read_dir(root.join("opt")).await?;
+    let mut jobs: JoinSet<io::Result<()>> = JoinSet::new();
+    while let Some(entry) = store.next_entry().await? {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_generation_name(&name)
+            || packages.contains(&format!("opt/{name}"))
+            || !entry.file_type().await?.is_dir()
+        {
+            continue;
+        }
+        perf::incr(PerfOp::GcCandidate);
+        perf::failpoint("gc_before")?;
+        if jobs.len() == 8 {
+            jobs.join_next()
+                .await
+                .unwrap()
+                .map_err(io::Error::other)??;
+        }
+        jobs.spawn(fs::remove_dir_all(entry.path()));
+        perf::incr(PerfOp::GcDelete);
+    }
+    while let Some(result) = jobs.join_next().await {
+        result.map_err(io::Error::other)??;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    const OLD: &str = "11111111111111111111111111111111";
-    const NEW: &str = "22222222222222222222222222222222";
-    const PRUNED: &str = "33333333333333333333333333333333";
-
-    /// 2世代ぶんの公開済みレイアウトを作り、init.lua は NEW を指す。
-    async fn fixture(packpath: &Path) {
-        let gen_root = packpath.join("pack").join("_gen");
-        tokio::fs::create_dir_all(gen_root.join("generations"))
+    async fn publish(root: &Path, package: &str, inputs: &[u8]) -> String {
+        let entry = format!("opt/{package}");
+        fs::create_dir_all(root.join(&entry)).await.unwrap();
+        let plan = GenerationPlan::new(vec![entry], &[], RuntimeManifest::default(), inputs);
+        let stage = tempfile::tempdir_in(root).unwrap();
+        publish_generation(root, &plan, inputs, stage.path())
             .await
             .unwrap();
-        tokio::fs::create_dir_all(packpath.join("generations"))
-            .await
-            .unwrap();
-        for (id, control) in [
-            (OLD, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            (NEW, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-        ] {
-            let entry = format!("opt/{control}");
-            tokio::fs::create_dir_all(gen_root.join(&entry))
-                .await
-                .unwrap();
-            let manifest = GenerationManifest {
-                version: 2,
-                entries: vec![entry.clone()],
-                generation_id: id.to_string(),
-                plan: Some(GenerationPlan {
-                    schema: GenerationPlan::SCHEMA,
-                    merge_abi: GenerationPlan::MERGE_ABI,
-                    entries: vec![entry],
-                    control_ids: vec![control.to_string()],
-                    runtime: RuntimeManifest::default(),
-                }),
-                runtime: RuntimeManifest::default(),
-            };
-            tokio::fs::write(
-                gen_root.join("generations").join(id).with_extension("json"),
-                serde_json::to_vec(&manifest).unwrap(),
-            )
-            .await
-            .unwrap();
-            tokio::fs::write(
-                packpath.join("generations").join(id).with_extension("lua"),
-                b"-- stale loader\n",
-            )
-            .await
-            .unwrap();
-        }
-        write_generation_registry(&gen_root, OLD).await.unwrap();
-        write_generation_registry(&gen_root, NEW).await.unwrap();
-        point_init_to(
-            packpath,
-            &packpath.join("generations").join(NEW).with_extension("lua"),
-        )
-        .await
-        .unwrap();
+        plan.id()
     }
 
     #[tokio::test]
-    async fn lists_retained_generations_newest_first_with_current_marked() {
-        let tmp = tempfile::tempdir().unwrap();
-        fixture(tmp.path()).await;
-        let generations = list_generations(tmp.path()).await.unwrap();
-        let ids: Vec<_> = generations.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, [NEW, OLD]);
-        assert!(generations[0].current && !generations[1].current);
-        assert!(generations.iter().all(|g| g.bootable && g.packages == 1));
-    }
-
-    #[tokio::test]
-    async fn switch_by_prefix_repoints_init_and_rerenders_loader() {
-        let tmp = tempfile::tempdir().unwrap();
-        fixture(tmp.path()).await;
-        let info = switch_generation(tmp.path(), "1111").await.unwrap();
-        assert_eq!(info.id, OLD);
-        assert!(info.current);
-
-        let loader = tmp
-            .path()
-            .join("generations")
-            .join(OLD)
-            .with_extension("lua");
+    async fn names_and_leases_protect_both_views_and_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let old = publish(root, &a, b"[1]").await;
+        let new = publish(root, &b, b"[2]").await;
+        let view = root.join(generation(&old));
+        assert!(view.join("pack/_gen/opt").join(&a).is_dir());
+        assert!(!view.join("pack/_gen/opt").join(&b).exists());
         assert_eq!(
-            tokio::fs::canonicalize(tmp.path().join("init.lua"))
-                .await
-                .unwrap(),
-            tokio::fs::canonicalize(&loader).await.unwrap()
+            fs::read_link(root.join("init.lua")).await.unwrap(),
+            generation(&new).join("init.lua")
         );
-        let content = tokio::fs::read(&loader).await.unwrap();
-        assert_eq!(content, render_init(&["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]));
-
-        let ids: Vec<_> = list_generations(tmp.path())
+        assert_eq!(set_alias(root, "stable", Some(&old)).await.unwrap(), old);
+        assert_eq!(set_alias(root, "stable", Some(&old)).await.unwrap(), old);
+        assert!(set_alias(root, "stable", None).await.is_err());
+        for name in ["..", "a/b", "DEMO", "face", ""] {
+            assert!(set_alias(root, name, None).await.is_err());
+        }
+        assert_eq!(current(root).await.unwrap().as_ref(), Some(&new));
+        // Model a generation aging out of the rolling history.
+        let truncate = || {
+            fs::write(
+                root.join("registry.json"),
+                serde_json::to_vec(&[&new]).unwrap(),
+            )
+        };
+        truncate().await.unwrap();
+        collect_generations(root).await.unwrap();
+        assert_eq!(list_generations(root).await.unwrap()[1].aliases, ["stable"]);
+        assert_eq!(switch_generation(root, "stable").await.unwrap().id, old);
+        assert_eq!(current_inputs(root).await.unwrap().unwrap(), b"[1]");
+        switch_generation(root, &new[..16]).await.unwrap();
+        remove_alias(root, "stable").await.unwrap();
+        truncate().await.unwrap();
+        let lease = root.join("leases").join(&old).join("active.json");
+        fs::create_dir_all(lease.parent().unwrap()).await.unwrap();
+        fs::write(&lease, format!(r#"{{"pid":{}}}"#, std::process::id()))
             .await
-            .unwrap()
-            .into_iter()
-            .map(|g| (g.id, g.current))
-            .collect();
-        assert_eq!(ids, [(OLD.to_string(), true), (NEW.to_string(), false)]);
+            .unwrap();
+        collect_generations(root).await.unwrap();
+        assert!(view.join("pack/_gen/opt").join(&a).is_dir());
+        assert_eq!(list_generations(root).await.unwrap()[1].in_use, 1);
+        fs::remove_file(&lease).await.unwrap();
+        collect_generations(root).await.unwrap();
+        assert!(!view.exists() && !root.join("opt").join(&a).exists());
+        assert!(root.join("init.lua").is_file() && root.join("opt").join(&b).is_dir());
     }
 
     #[tokio::test]
-    async fn switch_rejects_unknown_ambiguous_and_broken_generations() {
-        let tmp = tempfile::tempdir().unwrap();
-        fixture(tmp.path()).await;
-        let err = |e: io::Error| e.to_string();
-
+    async fn input_only_changes_are_generations_and_ambiguous_switch_is_non_destructive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = "b".repeat(32);
+        let first = publish(root, &package, b"[1]").await;
+        let second = publish(root, &package, b"[2]").await;
+        assert_ne!(first, second);
+        let mut retained = Retained::read(root).await.unwrap();
+        retained.ids.push(format!("{}0", &first[..31]));
         assert!(
-            err(switch_generation(tmp.path(), "4").await.unwrap_err())
-                .contains("no retained generation")
+            retained
+                .resolve(&first[..16])
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
         );
-        assert!(
-            err(switch_generation(tmp.path(), "../x").await.unwrap_err())
-                .contains("invalid generation ID")
-        );
-
-        // OLD と同じ先頭を持つ世代を registry に足すと、先頭一致が曖昧になる。
-        let gen_root = tmp.path().join("pack").join("_gen");
-        let twin = "11111111111111111111111111111112";
-        tokio::fs::copy(
-            gen_root
-                .join("generations")
-                .join(OLD)
-                .with_extension("json"),
-            gen_root
-                .join("generations")
-                .join(twin)
-                .with_extension("json"),
+        assert!(switch_generation(root, "../").await.is_err());
+        fs::remove_file(
+            root.join(generation(&first))
+                .join("pack/_gen/opt")
+                .join(&package),
         )
         .await
         .unwrap();
-        write_generation_registry(&gen_root, twin).await.unwrap();
-        assert!(
-            err(switch_generation(tmp.path(), "1111").await.unwrap_err()).contains("ambiguous")
-        );
-
-        // パッケージが消えた世代へは切り替えず、init.lua も動かさない。
-        tokio::fs::remove_dir_all(gen_root.join("opt/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
-            .await
-            .unwrap();
-        assert!(
-            err(switch_generation(tmp.path(), OLD).await.unwrap_err()).contains("cannot be booted")
-        );
-        assert_eq!(
-            tokio::fs::read_link(tmp.path().join("init.lua"))
-                .await
-                .unwrap()
-                .file_stem()
-                .unwrap(),
-            NEW
-        );
+        assert!(switch_generation(root, &first).await.is_err());
+        assert_eq!(current(root).await.unwrap(), Some(second));
+        assert_eq!(current_inputs(root).await.unwrap().unwrap(), b"[2]");
     }
 
     #[tokio::test]
-    async fn registry_keeps_the_newest_retain_generations() {
-        let tmp = tempfile::tempdir().unwrap();
-        let gen_root = tmp.path().join("pack").join("_gen");
-        tokio::fs::create_dir_all(gen_root.join("generations"))
-            .await
-            .unwrap();
-        let ids: Vec<String> = (0..RETAIN_GENERATIONS + 2)
-            .map(|i| format!("{i:032x}"))
-            .collect();
-        for id in &ids {
-            write_generation_registry(&gen_root, id).await.unwrap();
-        }
-        let registry = read_generation_registry(&gen_root).await;
-        assert_eq!(RETAIN_GENERATIONS, 64);
-        assert_eq!(registry.len(), RETAIN_GENERATIONS);
-        assert_eq!(registry.first(), ids.last());
-        assert!(!registry.contains(&ids[0]) && !registry.contains(&ids[1]));
-    }
-
-    #[tokio::test]
-    async fn prune_drops_metadata_of_unregistered_generations() {
-        let tmp = tempfile::tempdir().unwrap();
-        fixture(tmp.path()).await;
-        let gen_root = tmp.path().join("pack").join("_gen");
-        let json = gen_root
-            .join("generations")
-            .join(PRUNED)
-            .with_extension("json");
-        let lua = tmp
-            .path()
-            .join("generations")
-            .join(PRUNED)
-            .with_extension("lua");
-        tokio::fs::write(&json, b"{}").await.unwrap();
-        tokio::fs::write(&lua, b"").await.unwrap();
-
-        prune_unregistered_generations(&gen_root, tmp.path()).await;
-
-        assert!(!json.exists() && !lua.exists());
-        for id in [OLD, NEW] {
-            assert!(
-                gen_root
-                    .join("generations")
-                    .join(id)
-                    .with_extension("json")
-                    .exists()
-            );
-            assert!(
-                tmp.path()
-                    .join("generations")
-                    .join(id)
-                    .with_extension("lua")
-                    .exists()
-            );
-        }
-        assert!(gen_root.join("generations").join("registry.json").exists());
-    }
-
-    async fn write_lease(gen_root: &Path, id: &str, pid: u32, host: &str) -> PathBuf {
-        let dir = gen_root.join("leases").join(id);
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let path = dir.join(format!("{pid}.json"));
-        tokio::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({ "pid": pid, "host": host, "started": 0 }))
-                .unwrap(),
+    async fn foreign_and_recent_unreadable_leases_survive_but_dead_process_is_reaped() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "a".repeat(32);
+        let leases = temp.path().join("leases").join(&id);
+        fs::create_dir_all(&leases).await.unwrap();
+        fs::write(
+            leases.join("foreign"),
+            br#"{"pid":11111,"host":"other-host"}"#,
         )
         .await
         .unwrap();
-        path
-    }
-
-    /// 終了済みの子プロセスの pid。すぐには再利用されない。
-    fn dead_pid() -> u32 {
+        fs::write(leases.join("new"), b"").await.unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        pid
-    }
-
-    #[tokio::test]
-    async fn live_leases_count_running_pids_and_drop_dead_ones() {
-        let tmp = tempfile::tempdir().unwrap();
-        let gen_root = tmp.path();
-        let host = hostname();
-        write_lease(gen_root, OLD, std::process::id(), &host).await;
-        let dead = write_lease(gen_root, NEW, dead_pid(), &host).await;
-        // 別ホストの pid は確かめられないので生存とみなす。
-        write_lease(gen_root, PRUNED, dead_pid(), "elsewhere").await;
-
-        let live = live_leases(gen_root).await;
-        assert_eq!(
-            live.into_iter().collect::<Vec<_>>(),
-            [(OLD.to_string(), 1), (PRUNED.to_string(), 1)]
-        );
-        assert!(!dead.exists() && !dead.parent().unwrap().exists());
-    }
-
-    #[tokio::test]
-    async fn leased_generations_outside_the_registry_are_kept_and_listed() {
-        let tmp = tempfile::tempdir().unwrap();
-        fixture(tmp.path()).await;
-        let gen_root = tmp.path().join("pack").join("_gen");
-        // PRUNED は registry に無いが、起動中の Neovim が使っている。
-        tokio::fs::copy(
-            gen_root
-                .join("generations")
-                .join(OLD)
-                .with_extension("json"),
-            gen_root
-                .join("generations")
-                .join(PRUNED)
-                .with_extension("json"),
-        )
-        .await
-        .unwrap();
-        let lua = tmp
-            .path()
-            .join("generations")
-            .join(PRUNED)
-            .with_extension("lua");
-        tokio::fs::write(&lua, b"").await.unwrap();
-        write_lease(&gen_root, PRUNED, std::process::id(), &hostname()).await;
-
-        prune_unregistered_generations(&gen_root, tmp.path()).await;
-        assert!(lua.exists());
-
-        let generations = list_generations(tmp.path()).await.unwrap();
-        let ids: Vec<_> = generations
-            .iter()
-            .map(|g| (g.id.as_str(), g.in_use))
-            .collect();
-        assert_eq!(ids, [(NEW, 0), (OLD, 0), (PRUNED, 1)]);
+        fs::write(leases.join("dead"), format!(r#"{{"pid":{pid}}}"#))
+            .await
+            .unwrap();
+        assert_eq!(live_leases(temp.path()).await.unwrap()[&id], 2);
+        assert!(!leases.join("dead").exists());
     }
 }

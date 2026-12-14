@@ -72,6 +72,14 @@ fn isolated_local_git_install_refresh_and_locked_are_deterministic() {
     let init = app.join("init.lua");
     assert!(init.is_file(), "cold install must publish init.lua");
     assert!(lockfile.is_file(), "cold install must write the lockfile");
+    let first_id = init
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
     let first_mtime = fs::metadata(&init).unwrap().modified().unwrap();
 
     run_rsplug(&home, &lockfile, &config, Some("--install"));
@@ -128,7 +136,70 @@ fn isolated_local_git_install_refresh_and_locked_are_deterministic() {
         serde_json::from_str(&fs::read_to_string(&lockfile).unwrap()).unwrap();
     assert_eq!(lock["locked"].as_object().unwrap().len(), 1);
     assert!(
-        app.join("pack/_gen").is_dir(),
+        init.is_symlink()
+            && init
+                .canonicalize()
+                .unwrap()
+                .with_file_name("pack/_gen/opt")
+                .is_dir(),
         "isolated cache must contain generated pack output"
+    );
+
+    let current_id = init
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    assert_ne!(first_id, current_id);
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rsplug"))
+            .env("HOME", &home)
+            .env("RSPLUG_CONFIG_FILES", "/missing.toml")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    cli(&[
+        "--alias",
+        &format!("retained={}", first_id.to_str().unwrap()),
+    ]);
+    assert!(cli(&["--list-generations"]).contains("retained"));
+    let output = Command::new("nvim")
+        .args(["--clean", "-u", "NONE", "-i", "NONE", "--headless", "-l"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/generation.lua"))
+        .arg(app.canonicalize().unwrap())
+        .arg(&first_id)
+        .arg(&current_id)
+        .env("NVIM_APPNAME", "rsplug-generation-test")
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    cli(&["--switch-generation", "retained"]);
+    cli(&["--unalias", "retained"]);
+    assert!(!cli(&["--list-generations"]).contains("aliases: retained"));
+    assert_eq!(
+        init.canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap(),
+        first_id
     );
 }
