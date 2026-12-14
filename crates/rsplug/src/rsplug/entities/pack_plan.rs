@@ -27,6 +27,7 @@ mod merge;
 
 #[path = "generations.rs"]
 mod generations;
+pub(crate) use generations::generation_inputs;
 use generations::{collect_generations, generation_is_current, publish_generation};
 pub use generations::{
     current_inputs, list_generations, remove_alias, set_alias, switch_generation,

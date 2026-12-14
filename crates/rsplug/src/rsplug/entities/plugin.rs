@@ -1489,7 +1489,7 @@ impl Plugin {
                     .strip_prefix(cache_dir)
                     .map_err(std::io::Error::other)?
                     .to_path_buf();
-                let snapshot = selection::Snapshot::new(relative, &identity);
+                let snapshot = selection::Snapshot::remote(relative, &identity, &canonical);
                 let runtime_identity = snapshot.identity();
                 catalogs.ready.lock().await.insert(id, snapshot);
                 let loaded = assembly::assemble_loaded_plugin(

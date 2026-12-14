@@ -113,6 +113,7 @@ pub(super) async fn capture(
         Ok(Snapshot {
             root: Path::new(".local").join(key),
             digest: digest.to_le_bytes(),
+            lock_id: None,
         })
     })
     .await

@@ -85,6 +85,7 @@ vim.cmd("qa!")
     let out = Command::new("nvim")
         .current_dir(home)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("NVIM_APPNAME", "rsplug-selection-test")
         .args([
             "--headless",
@@ -203,4 +204,71 @@ lua_after="vim.g.hook = vim.g.hook .. '-after'"
         home,
         "vim.cmd('doautocmd User TestDev'); assert(not vim.g.loaded_dev and vim.g.upstream == 'remote')",
     );
+}
+
+#[test]
+fn replacing_a_selected_checkout_does_not_require_the_old_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let first = repo(home, "first", "old");
+    let second = repo(home, "second", "retained");
+    fs::write(
+        home.join("plugins.toml"),
+        format!(
+            "[[plugins]]\nrepo={first:?}\nstart=true\n[[plugins]]\nrepo={second:?}\nstart=true\n"
+        ),
+    )
+    .unwrap();
+    run(home, &["-i"], true);
+    let root = home.join(".cache/rsplug");
+    let active = fs::canonicalize(root.join("init.lua")).unwrap();
+    let inputs = fs::read(active.with_file_name("inputs.json")).unwrap();
+    let inputs: Vec<serde_json::Value> = serde_json::from_slice(&inputs).unwrap();
+    let old_path = |name: &str| {
+        let input = inputs.iter().find(|input| input["name"] == name).unwrap();
+        root.join("repos")
+            .join(input["snapshot"]["root"].as_str().unwrap())
+    };
+    fs::rename(old_path("first"), home.join("lost-first")).unwrap();
+    repo(home, "first", "replacement");
+    run(home, &["-i", "-u", "-p", "first"], true);
+    nvim(
+        home,
+        "assert(vim.g.first == 'replacement' and vim.g.second == 'retained')",
+    );
+    fs::rename(old_path("second"), home.join("lost-second")).unwrap();
+    let outcome = run(home, &["-i", "-u", "-p", "first"], false);
+    assert!(String::from_utf8_lossy(&outcome.stderr).contains("cannot reuse snapshot"));
+}
+
+#[test]
+fn an_unselected_alias_protects_the_shared_lock_even_when_absent_from_the_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let remote = repo(home, "upstream", "v1");
+    let one = format!("[[plugins]]\nname='one'\nrepo={remote:?}\nstart=true\n");
+    let two = format!("[[plugins]]\nname='two'\nrepo={remote:?}\nstart=true\n");
+    let config = home.join("plugins.toml");
+    fs::write(&config, format!("{one}{two}")).unwrap();
+    run(home, &["-i"], true);
+    let before = locked(home);
+    let init = home.join(".cache/rsplug/init.lua");
+    let active = fs::read_link(&init).unwrap();
+    fs::rename(home.join("upstream"), home.join("offline")).unwrap();
+    for spec in [format!("{one}{two}"), one.clone()] {
+        fs::write(&config, spec).unwrap();
+        let outcome = run(home, &["-u", "-p", "one"], false);
+        let error = String::from_utf8_lossy(&outcome.stderr);
+        assert!(
+            error.contains("shares a lock entry with unselected plugin two"),
+            "{error}"
+        );
+        assert_eq!(locked(home), before);
+        assert_eq!(fs::read_link(&init).unwrap(), active);
+    }
+    fs::rename(home.join("offline"), home.join("upstream")).unwrap();
+    repo(home, "upstream", "v2");
+    fs::write(config, format!("{one}{two}")).unwrap();
+    run(home, &["-u", "-p", "one", "-p", "two"], true);
+    assert_ne!(locked(home), before);
 }

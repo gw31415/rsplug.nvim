@@ -61,17 +61,24 @@ async fn plan_at(root: &Path, id: &str) -> io::Result<GenerationPlan> {
     Ok(plan)
 }
 
-pub async fn current_inputs(root: &Path) -> io::Result<Option<Vec<u8>>> {
-    let Some(id) = current(root).await? else {
-        return Ok(None);
-    };
-    let inputs = fs::read(root.join(generation(&id)).join("inputs.json")).await?;
+pub(crate) async fn generation_inputs(root: &Path, id: &str) -> io::Result<Vec<u8>> {
+    if !is_generation_name(id) {
+        return Err(bad("invalid generation id"));
+    }
+    let inputs = fs::read(root.join(generation(id)).join("inputs.json")).await?;
     if crate::rsplug::util::hash::digest_hash_hex_string(&inputs)
-        != plan_at(root, &id).await?.inputs_hash
+        != plan_at(root, id).await?.inputs_hash
     {
         return Err(bad(format!("invalid selection for generation {id}")));
     }
-    Ok(Some(inputs))
+    Ok(inputs)
+}
+
+pub async fn current_inputs(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    match current(root).await? {
+        Some(id) => Ok(Some(generation_inputs(root, &id).await?)),
+        None => Ok(None),
+    }
 }
 
 async fn registry(root: &Path) -> io::Result<Vec<String>> {

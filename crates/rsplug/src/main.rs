@@ -598,7 +598,7 @@ async fn app() -> Result<(), Error> {
             overrides.as_deref(),
             prior.as_deref(),
             DEFAULT_REPOCACHE_DIR.as_path(),
-            install,
+            mode,
         )
         .await?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
