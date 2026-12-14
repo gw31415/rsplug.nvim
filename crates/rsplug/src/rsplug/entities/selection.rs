@@ -271,3 +271,75 @@ pub(crate) async fn plan(
 
 #[path = "local.rs"]
 mod local;
+
+/// Local snapshots have no lockfile or repository index. Their only owners
+/// are the generations (including aliases and live leases) which use them.
+pub(crate) async fn prune_snapshots(root: &Path, retained: &[String]) -> io::Result<()> {
+    use tokio::fs;
+    let cache = root.join("repos");
+    let store = cache.join(".local");
+    if !store.try_exists()? {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(&cache).await?.is_dir()
+        || !fs::symlink_metadata(&store).await?.is_dir()
+    {
+        return Err(invalid(
+            "expected real directories for the local snapshot store",
+        ));
+    }
+    let mut keep = HashSet::new();
+    for id in retained {
+        let bytes = fs::read(root.join("generations").join(id).join("inputs.json")).await?;
+        let inputs: Vec<Input> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        for snapshot in inputs.into_iter().filter_map(|i| i.snapshot) {
+            if let Ok(relative) = snapshot.root.strip_prefix(".local") {
+                keep.insert(relative.to_owned());
+            }
+        }
+    }
+    let mut entries = fs::read_dir(&store).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if key.len() == 32
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && !keep.contains(Path::new(key))
+            && entry.file_type().await?.is_dir()
+        {
+            fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prune_only_unowned_checkout_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = root.join("repos/.local");
+        let kept = "a".repeat(32);
+        let stale = "b".repeat(32);
+        for name in [&kept[..], &stale[..], "unfinished"] {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+        }
+        let generation = root.join("generations/active");
+        std::fs::create_dir_all(&generation).unwrap();
+        let mut config: Config =
+            toml::from_str("[[plugins]]\nname='sample'\non_map = {nx='go'}").unwrap();
+        config.plugins[0].cache.snapshot = Some(Snapshot {
+            root: Path::new(".local").join(&kept),
+            digest: [0; 16],
+        });
+        let bytes = encode(config, &RepoJobRegistry::new()).await.unwrap();
+        std::fs::write(generation.join("inputs.json"), bytes).unwrap();
+        prune_snapshots(root, &["active".into()]).await.unwrap();
+        assert!(store.join(kept).is_dir());
+        assert!(!store.join(stale).exists());
+        assert!(store.join("unfinished").is_dir());
+    }
+}
