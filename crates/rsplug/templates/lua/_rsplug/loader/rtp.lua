@@ -30,7 +30,11 @@ function M.add(id)
 		if entry == dir then
 			return
 		end
-		if not insp and entry:sub(1, #pack_root + 1) == pack_root .. '/' then
+		-- :packadd! compares resolved paths. A generation's opt links
+		-- resolve outside its root, so they are not insertion anchors.
+		if not insp and not after_insp
+			and entry:sub(1, #pack_root + 1) == pack_root .. '/'
+			and entry:sub(1, #opt_root + 1) ~= opt_root .. '/' then
 			insp = i + 1
 		end
 		if not after_insp and entry:match('/after/?$') then

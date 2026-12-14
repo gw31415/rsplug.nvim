@@ -205,6 +205,19 @@ pub struct LoadedPlugin {
 }
 
 impl LoadedPlugin {
+    // Skip an incomplete git snapshot before it can enter a merged package,
+    // a control script or the frozen generation's list of required packages.
+    fn installable(&self) -> bool {
+        let HowToPlaceFiles::CopyEachFile(files) = &self.files;
+        if self.dotgit && !files.contains_key(Path::new(".git")) {
+            msg(Message::PluginDotgitMissing(
+                self.plugin_id().as_str().into(),
+            ));
+            return false;
+        }
+        true
+    }
+
     /// 全フィールドの [`Hash`] から [`PluginID`] を導出する。
     /// フィールド追加・変更は自動的に PluginID に反映される。
     pub fn plugin_id(&self) -> PluginID {
@@ -1028,8 +1041,6 @@ struct Files {
     is_lazy_registration: bool,
     /// 配置エントリ（ファイル・sealed-dir 不分別）。install で各 `source.yank` に任せる。
     entries: Vec<(PathBuf, Arc<FileSource>)>,
-    /// dotgit=true かつ repo 由来なら install 時に snapshot の .git を pack に copy する。
-    dotgit: bool,
 }
 
 #[cfg(unix)]
@@ -1901,6 +1912,9 @@ impl PackPlan {
     pub fn load(&mut self, mut plugins: BinaryHeap<LoadedPlugin>) {
         let drained: Vec<LoadedPlugin> = plugins.drain().collect();
         for p in drained {
+            if !p.installable() {
+                continue;
+            }
             let (rest, doc) = p.split_doc();
             if let Some(doc) = doc {
                 self.doc_plugins.push(doc);
@@ -1919,6 +1933,9 @@ impl PackPlan {
     }
     /// PluginLoaded をインサートする。その PluginLoaded の実行制御や設定に必要な LazyRegistration を返す。
     pub fn insert(&mut self, loaded_plugin: LoadedPlugin) {
+        if !loaded_plugin.installable() {
+            return;
+        }
         let id = loaded_plugin.plugin_id();
         let id_str = id.as_str();
         let already_installed = !self.installing.insert(id_str.clone().into());
@@ -1934,7 +1951,7 @@ impl PackPlan {
             order,
             merge_enabled: _,
             is_lazy_registration,
-            dotgit,
+            dotgit: _,
         } = loaded_plugin;
 
         if !is_lazy_registration {
@@ -1948,13 +1965,7 @@ impl PackPlan {
                     let entry = self.files.entry(id_str.clone()).or_insert(Files {
                         is_lazy_registration,
                         entries: Vec::new(),
-                        dotgit,
                     });
-                    // 同 id に複数 LoadedPlugin が統合される場合、最初にエントリを作った
-                    // LoadedPlugin の is_lazy_registration/dotgit が or_insert で固定されるのを防ぐため、
-                    // 既存エントリのフラグを update する（どれか1つでも true なら true）。
-                    entry.is_lazy_registration = entry.is_lazy_registration || is_lazy_registration;
-                    entry.dotgit = entry.dotgit || dotgit;
                     // ファイル・sealed-dir を事前分類せずそのまま保持。
                     // install で `source.yank` が種別（file/dir/symlink）を判定して配置する。
                     entry.entries.push((path, item.source));
@@ -2111,15 +2122,7 @@ impl PackPlan {
             });
         }
 
-        for (
-            id,
-            Files {
-                is_lazy_registration: _,
-                entries,
-                dotgit,
-            },
-        ) in files
-        {
+        for (id, Files { entries, .. }) in files {
             let id: Arc<str> = id.into();
             let published = gen_root.join("opt").join(id.as_ref());
             // 既存パッケージは内容ハッシュで識別（同じ id ≡ 同じ内容）なので再利用し copy を skip。
@@ -2133,17 +2136,6 @@ impl PackPlan {
                 continue;
             }
             let dir = staging.join("opt").join(id.as_ref());
-            // dotgit=true だが `.git` エントリが無い（snapshot に `.git` が無い）場合は、
-            // `.git` 無しで install すると git 利用プラグインが壊れるため pack install を skip し、
-            // `-u` での再 materialize を促す（plugin は lock に残る）。`.git` があれば通常エントリとして yank される。
-            if dotgit
-                && !entries
-                    .iter()
-                    .any(|(p, _)| p.as_path() == Path::new(".git"))
-            {
-                msg(Message::PluginDotgitMissing(id.clone()));
-                continue;
-            }
             let dir: Arc<Path> = Arc::from(dir);
             crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::QueuedJob);
             package_tx
@@ -2426,7 +2418,6 @@ mod tests {
                         handle: None,
                     }),
                 )],
-                dotgit: false,
             },
         )]);
         let pairs = BTreeMap::from([(String::from("lua"), vec![id.to_string()])]);

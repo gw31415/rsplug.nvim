@@ -70,8 +70,12 @@ return setmetatable({
 				loader.load(id)
 			end
 			for _, after in ipairs((hooks and hooks.after) or {}) do after() end
-			for _, on_source_id in ipairs(source2pkgid[id] or {}) do
-				require '_rsplug'.packadd(on_source_id)
+			local dependents = source2pkgid[id]
+			if dependents then
+				-- Recursive loads retire themselves from the original list.
+				for _, target in ipairs(vim.list_slice(dependents)) do
+					require '_rsplug'.packadd(target)
+				end
 			end
 		end, debug.traceback)
 		if not ok then

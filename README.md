@@ -116,7 +116,8 @@ rsplug --update -p nvim-telescope/telescope.nvim -p plenary.nvim ~/.config/nvim/
 Repeat `-p` (`--plugin`) for each name or repository. Use a plugin's `name`
 when set, otherwise its repository basename. A repository selector matches its
 canonical identity, not a particular revision. Unknown or ambiguous selectors
-fail before fetching.
+fail before fetching. Aliases of the same remote share one lock entry; select
+all of them together when updating that remote.
 
 A partial run starts from the **active generation**. Unselected plugins keep
 their published configuration and snapshot, even if removed from the TOML;
