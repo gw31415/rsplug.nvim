@@ -121,6 +121,15 @@ async fn materialize_inner(
         }));
     }
 
+    // The scheduler's warm path can see the directory before the keyed job
+    // returns. Never expose a half-extracted tarball or Git's unborn HEAD.
+    let parent = dest
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing snapshot parent"))?;
+    let stage = tempfile::Builder::new()
+        .prefix(".checkout-")
+        .tempdir_in(parent)?;
+    let checkout = stage.path().join("tree");
     if use_tarball {
         crate::rsplug::perf::failpoint("materialize_before")?;
         let tarball_ok = {
@@ -135,13 +144,13 @@ async fn materialize_inner(
                         ctx.http_client,
                         ctx.url.as_ref(),
                         &head_rev,
-                        dest,
+                        &checkout,
                         ctx.token.as_deref(),
                     ),
                 )
                 .await;
             let ok = match download {
-                Ok(archive) => archive.extract_to_snapshot(dest).await.is_ok(),
+                Ok(archive) => archive.extract_to_snapshot(&checkout).await.is_ok(),
                 Err(_) => false,
             };
             if ok {
@@ -155,6 +164,7 @@ async fn materialize_inner(
             ok
         };
         if tarball_ok {
+            tokio::fs::rename(&checkout, dest).await?;
             return Ok(Some(MaterializedSnapshot {
                 root: Arc::from(dest.to_path_buf()),
                 plain: true,
@@ -167,7 +177,8 @@ async fn materialize_inner(
 
     let _git = super::util::resources::git().await?;
     crate::rsplug::perf::failpoint("materialize_after")?;
-    git::init_snapshot(dest.to_path_buf(), ctx.source_git, ctx.oid).await?;
+    git::init_snapshot(&checkout, ctx.source_git, ctx.oid).await?;
+    tokio::fs::rename(&checkout, dest).await?;
     Ok(Some(MaterializedSnapshot {
         root: Arc::from(dest.to_path_buf()),
         plain: false,

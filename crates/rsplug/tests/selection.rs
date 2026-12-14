@@ -326,3 +326,24 @@ fn failed_overlays_and_interrupted_staging_leave_no_unowned_snapshots() {
     assert!(snapshot.is_dir());
     assert_eq!(fs::read_link(root.join("init.lua")).unwrap(), before);
 }
+
+#[test]
+fn cold_aliases_share_only_complete_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let remote = repo(home, "upstream", "one");
+    let declarations = (1..=4)
+        .map(|n| format!("[[plugins]]\nname='alias{n}'\nrepo={remote:?}\nstart=true\n"))
+        .collect::<String>();
+    fs::write(home.join("plugins.toml"), declarations).unwrap();
+    run(home, &["-i"], true);
+    let root = home.join(".cache/rsplug");
+    let entry = fs::read_link(root.join("init.lua")).unwrap();
+    let frozen = fs::read(root.join(entry).with_file_name("inputs.json")).unwrap();
+    let inputs: Vec<serde_json::Value> = serde_json::from_slice(&frozen).unwrap();
+    assert_eq!(inputs.len(), 4);
+    let snapshot = &inputs[0]["snapshot"];
+    assert!(snapshot.is_object());
+    assert!(inputs.iter().all(|input| input["snapshot"] == *snapshot));
+    nvim(home, "assert(vim.g.upstream == 'one')");
+}
