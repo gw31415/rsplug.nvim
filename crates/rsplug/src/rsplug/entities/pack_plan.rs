@@ -1079,26 +1079,71 @@ impl Drop for StagingGuard {
     }
 }
 
-/// 前回クラッシュ等で残った `.staging-*` を best-effort で削除する。
-/// staging は init.lua / manifest のいずれからも参照されないため、任何時点で安全に消せる。
-async fn cleanup_stale_staging(gen_root: &Path) {
+enum StageKind {
+    Publication,
+    Checkout,
+}
+
+impl StageKind {
+    fn accepts(&self, name: &str) -> bool {
+        match self {
+            Self::Publication => name.starts_with(".staging-"),
+            Self::Checkout => name
+                .strip_prefix(".staging-checkout-")
+                .and_then(|rest| rest.split_once('-'))
+                .is_some_and(|(pid, nonce)| {
+                    pid.parse::<i32>().is_ok_and(|p| p > 0)
+                        && nonce.len() == 12
+                        && nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+                }),
+        }
+    }
+}
+
+pub(crate) async fn checkout_stage(worktrees: &Path) -> io::Result<tempfile::TempDir> {
+    // Only on an actual cache miss. A peer may be acquiring another build
+    // variant, so a directory name alone is never proof that it is abandoned.
+    cleanup_stale_staging(worktrees, StageKind::Checkout).await;
+    let pid = std::process::id();
+    let stage = tempfile::Builder::new()
+        .prefix(&format!(".staging-checkout-{pid}-"))
+        .rand_bytes(12)
+        .tempdir_in(worktrees)?;
+    tokio::fs::write(stage.path().join(".lease"), pid.to_string()).await?;
+    Ok(stage)
+}
+
+async fn cleanup_stale_staging(gen_root: &Path, kind: StageKind) {
     const STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
     let Ok(mut rd) = tokio::fs::read_dir(gen_root).await else {
         return;
     };
     while let Ok(Some(entry)) = rd.next_entry().await {
         if let Some(name) = entry.file_name().to_str()
-            && name.starts_with(".staging-")
+            && kind.accepts(name)
+            && entry.file_type().await.is_ok_and(|t| t.is_dir())
         {
             let lease = entry.path().join(".lease");
-            let owner_status = if let Ok(contents) = tokio::fs::read_to_string(&lease).await
+            let owner_status = if tokio::fs::symlink_metadata(&lease)
+                .await
+                .is_ok_and(|t| t.is_file())
+                && let Ok(contents) = tokio::fs::read_to_string(&lease).await
                 && let Ok(pid) = contents.trim().parse::<i32>()
+                && pid > 0
             {
+                if matches!(kind, StageKind::Checkout)
+                    && !name.starts_with(&format!(".staging-checkout-{pid}-"))
+                {
+                    continue;
+                }
                 #[cfg(unix)]
                 {
                     // A live owner keeps its private staging tree. A stale owner
                     // (including a crashed process) may be reclaimed next run.
-                    Some(unsafe { libc::kill(pid, 0) == 0 })
+                    Some(
+                        unsafe { libc::kill(pid, 0) == 0 }
+                            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
+                    )
                 }
                 #[cfg(not(unix))]
                 {
@@ -1112,6 +1157,9 @@ async fn cleanup_stale_staging(gen_root: &Path) {
             }
             if owner_status == Some(false) {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                continue;
+            }
+            if matches!(kind, StageKind::Checkout) {
                 continue;
             }
             // A missing or unreadable lease is not proof that a process is
@@ -2061,7 +2109,7 @@ impl PackPlan {
         // 公開する（publication 失敗が公開ツリーを壊さないようにする）。
         // A true no-op has already returned above, so stale staging cleanup is
         // not part of the no-op mutation/probe path.
-        cleanup_stale_staging(&gen_root).await;
+        cleanup_stale_staging(&gen_root, StageKind::Publication).await;
         let staging_control_id = control_ids
             .first()
             .map(|id| id.to_string())
@@ -3826,6 +3874,38 @@ mod tests {
             before
         );
         assert!(!dir.path().join(".staging-none").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_checkout_reaps_only_positively_identified_dead_stages() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let live = checkout_stage(dir).await.unwrap();
+        let dead = dir.join(".staging-checkout-999999999-Aa1234Ber789");
+        let unrelated = dir.join(".checkout-user");
+        let mismatch = dir.join(".staging-checkout-999999998-Aa1234Ber789");
+        let missing = dir.join(".staging-checkout-999999997-Aa1234Ber789");
+        for p in [&dead, &unrelated, &mismatch, &missing] {
+            std::fs::create_dir(p).unwrap();
+        }
+        for p in [&dead, &unrelated, &mismatch] {
+            std::fs::write(p.join(".lease"), b"999999999").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            &unrelated,
+            dir.join(".staging-checkout-999999999-Abc456789123"),
+        )
+        .unwrap();
+        let _next = checkout_stage(dir).await.unwrap();
+        assert!(!dead.exists());
+        assert!(
+            live.path().is_dir() && unrelated.is_dir() && mismatch.is_dir() && missing.is_dir()
+        );
+        assert!(
+            dir.join(".staging-checkout-999999999-Abc456789123")
+                .is_symlink()
+        );
     }
 
     /// install 入口で前回クラッシュの `.staging-*` 残骸が掃除される。

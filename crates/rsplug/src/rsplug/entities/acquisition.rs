@@ -126,9 +126,7 @@ async fn materialize_inner(
     let parent = dest
         .parent()
         .ok_or_else(|| std::io::Error::other("missing snapshot parent"))?;
-    let stage = tempfile::Builder::new()
-        .prefix(".checkout-")
-        .tempdir_in(parent)?;
+    let stage = crate::rsplug::pack_plan::checkout_stage(parent).await?;
     let checkout = stage.path().join("tree");
     if use_tarball {
         crate::rsplug::perf::failpoint("materialize_before")?;
