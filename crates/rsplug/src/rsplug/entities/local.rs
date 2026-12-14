@@ -25,6 +25,11 @@ pub(super) async fn capture(
     }
     let store = cache.join(".local");
     fs::create_dir_all(&store)?;
+    if !fs::symlink_metadata(cache)?.is_dir() || !fs::symlink_metadata(&store)?.is_dir() {
+        return Err(invalid(
+            "expected real directories for the local snapshot store",
+        ));
+    }
     let store = store.canonicalize()?;
     if store.starts_with(&root) || root.starts_with(&store) {
         return Err(invalid(

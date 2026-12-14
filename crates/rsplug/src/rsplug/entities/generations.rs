@@ -531,7 +531,7 @@ pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
     while let Some(result) = jobs.join_next().await {
         result.map_err(io::Error::other)??;
     }
-    Ok(())
+    crate::rsplug::selection::prune_snapshots(root, &kept.ids).await
 }
 
 #[cfg(all(test, unix))]
