@@ -68,7 +68,10 @@ fn isolated_local_git_install_refresh_and_locked_are_deterministic() {
     // rev resolution is deterministic across Git versions and runners.
     git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    let repo = format!("file://{}", bare.display());
+    let repo = {
+        let path = bare.to_string_lossy().replace('\\', "/");
+        format!("file:///{}", path.trim_start_matches('/'))
+    };
     fs::write(&config, format!("[[plugins]]\nrepo = {:?}\n", repo)).unwrap();
 
     run_rsplug(&home, &lockfile, &config, Some("--install"));

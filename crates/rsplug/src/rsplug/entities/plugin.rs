@@ -136,6 +136,12 @@ impl RepoSource {
     pub(crate) fn default_cachedir(&self) -> PathBuf {
         let mut path = PathBuf::new();
         for comp in self.canonical().split('/').filter(|s| !s.is_empty()) {
+            // Windows would interpret a file:///C:/... drive as a new root.
+            #[cfg(windows)]
+            let comp = comp
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('\\', "%5C");
             path.push(comp);
         }
         path
@@ -648,11 +654,24 @@ pub(super) async fn publish_latest_snapshot(repo_root: &Path, key: &str) -> std:
 /// `default_cachedir()` は `canonical().split('/')` から作るので、components を `/` で
 /// 繋げば canonical に戻る（build_runtimepaths の dep catalog 解決用）。
 fn cachedir_to_canonical(cachedir: &Path) -> String {
-    cachedir
+    let key = cachedir
         .iter()
         .map(|c| c.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
-        .join("/")
+        .join("/");
+    #[cfg(windows)]
+    {
+        let key = key
+            .replace("%5C", "\\")
+            .replace("%3A", ":")
+            .replace("%25", "%");
+        if key.as_bytes().get(1..3) == Some(b":/") {
+            return format!("/{key}");
+        }
+        key
+    }
+    #[cfg(not(windows))]
+    key
 }
 
 /// URL末尾の `@rev` を分離する。authority部（`://` 〜 最初の `/`）内の `@` は無視する。
@@ -2570,13 +2589,27 @@ mod tests {
             "ssh://git@GitHub.COM/o/r.git",
         ] {
             let repo = RepoSource::from_str(s).unwrap();
-            let expected: PathBuf = repo
-                .canonical()
-                .split('/')
-                .filter(|seg| !seg.is_empty())
-                .collect();
-            assert_eq!(repo.default_cachedir(), expected, "mismatch for {:?}", s);
+            let path = repo.default_cachedir();
+            assert!(path.is_relative());
+            assert_eq!(
+                cachedir_to_canonical(&path),
+                repo.canonical(),
+                "mismatch for {:?}",
+                s
+            );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_letters_do_not_replace_the_cache_root() {
+        let repo = RepoSource::from_str("file:///C:/source/plugin").unwrap();
+        let path = repo.default_cachedir();
+        assert!(
+            path.components()
+                .all(|item| matches!(item, std::path::Component::Normal(_)))
+        );
+        assert_eq!(cachedir_to_canonical(&path), repo.canonical());
     }
 
     #[test]

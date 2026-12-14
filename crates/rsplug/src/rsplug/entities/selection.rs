@@ -203,6 +203,7 @@ pub(crate) async fn plan(
     prior: Option<&[u8]>,
     cache: &Path,
     mode: RunMode,
+    locks: &BTreeMap<String, crate::rsplug::LockedResource>,
 ) -> io::Result<Config> {
     let overrides = match overlay {
         Some(path) => overrides(&config, path).await?,
@@ -259,8 +260,8 @@ pub(crate) async fn plan(
             }
         }
     }
-    if mode.update() && !selectors.is_empty() {
-        validate_update_lock_scope(&config, &previous, &selected, &overrides)?;
+    if !mode.locked() && !selectors.is_empty() {
+        validate_lock_scope(&config, &previous, &selected, &overrides, locks)?;
     }
     for old in previous {
         let replacing = names
@@ -297,11 +298,12 @@ pub(crate) async fn plan(
     })
 }
 
-fn validate_update_lock_scope(
+fn validate_lock_scope(
     config: &Config,
     previous: &[Input],
     selected: &HashSet<usize>,
     overrides: &HashMap<usize, PathBuf>,
+    locks: &BTreeMap<String, crate::rsplug::LockedResource>,
 ) -> io::Result<()> {
     let mut changing = HashMap::new();
     let mut replacing = HashSet::new();
@@ -324,7 +326,7 @@ fn validate_update_lock_scope(
     let check = |key: &[u8; 16], excluded: &str| {
         if let Some(included) = changing.get(key) {
             return Err(invalid(format!(
-                "cannot update {included}: it shares a lock entry with unselected plugin {excluded}; include both with -p"
+                "cannot refresh {included}: it shares a lock entry with unselected plugin {excluded}; include both with -p"
             )));
         }
         Ok(())
@@ -333,6 +335,8 @@ fn validate_update_lock_scope(
         if !selected.contains(&index)
             && !overrides.contains_key(&index)
             && let Some(repo) = &plugin.cache.repo
+            // A never-installed alias with no existing pin has nothing to protect.
+            && locks.contains_key(&repo.canonical())
         {
             check(
                 &util::hash::digest_hash(repo.canonical().as_str()),
@@ -384,11 +388,13 @@ pub(crate) async fn prune_snapshots(root: &Path, retained: &[String]) -> io::Res
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let Some(key) = name.to_str() else { continue };
-        if key.len() == 32
+        let stale = key.strip_prefix(".capture-").is_some_and(|nonce| {
+            nonce.len() == 6 && nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        let orphan = key.len() == 32
             && key.bytes().all(|b| b.is_ascii_hexdigit())
-            && !keep.contains(Path::new(key))
-            && entry.file_type().await?.is_dir()
-        {
+            && !keep.contains(Path::new(key));
+        if (stale || orphan) && entry.file_type().await?.is_dir() {
             fs::remove_dir_all(entry.path()).await?;
         }
     }

@@ -190,7 +190,7 @@ async fn list_generations() -> Result<(), Error> {
             notes.push("current".to_string());
         }
         if !generation.bootable {
-            notes.push("missing packages".to_string());
+            notes.push("incomplete or damaged generation".to_string());
         }
         if !generation.aliases.is_empty() {
             notes.push(format!("aliases: {}", generation.aliases.join(", ")));
@@ -443,41 +443,21 @@ async fn app() -> Result<(), Error> {
         return Ok(());
     }
 
-    let Args {
-        install,
-        update,
-        lockfile,
-        locked,
-        plugin: selectors,
-        overrides,
-        watch,
-        completion: _,
-        man: _,
-        list_generations: _,
-        switch_generation: _,
-        alias: _,
-        unalias: _,
-        config_files,
-    } = Args::parse();
-
-    let partial = !selectors.is_empty();
-    if partial && !install && !update {
+    let args = Args::parse();
+    if !args.plugin.is_empty() && !args.install && !args.update {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "-p requires --install or --update",
         )
         .into());
     }
-    if watch {
-        let mut watched = config_files;
-        if let Some(file) = &overrides {
+    if args.watch {
+        let mut watched = args.config_files;
+        if let Some(file) = &args.overrides {
             watched.push(file.to_string_lossy().into_owned());
         }
         return watch_config_files(watched).await;
     }
-
-    let mode = RunMode::from_flags(install, update, locked);
-    let lockfile = lockfile.unwrap_or_else(|| DEFAULT_APP_DIR.join("rsplug.lock.json"));
 
     // Ensure the app cache dir exists up front. `Plugin::load` creates it as a
     // side effect of `--install`/`--update` (via `init_source`), but a flagless
@@ -488,6 +468,45 @@ async fn app() -> Result<(), Error> {
     // A partial plan reads both the active generation and lockfile. Serialize
     // read-modify-publish, not just the final symlink replacement.
     let transaction = rsplug::pack_plan::acquire_install_lock(DEFAULT_APP_DIR.as_path()).await?;
+
+    let overlay = args.overrides.is_some();
+    let result = synchronize(args, &transaction).await;
+    // Changed generations have already run GC. Reconcile interrupted or failed
+    // captures even on a no-op, under the same lock and retention policy.
+    if overlay
+        && !matches!(result, Ok(true))
+        && let Err(cleanup) = transaction.prune_local().await
+    {
+        match result {
+            Err(original) => {
+                return Err(std::io::Error::other(format!(
+                    "{original}; cannot clean local snapshots: {cleanup}"
+                ))
+                .into());
+            }
+            Ok(_) => return Err(cleanup.into()),
+        }
+    }
+    result.map(|_| ())
+}
+
+async fn synchronize(
+    args: Args,
+    transaction: &rsplug::pack_plan::InstallLock,
+) -> Result<bool, Error> {
+    let Args {
+        install,
+        update,
+        locked,
+        lockfile,
+        plugin: selectors,
+        overrides,
+        config_files,
+        ..
+    } = args;
+    let partial = !selectors.is_empty();
+    let mode = RunMode::from_flags(install, update, locked);
+    let lockfile = lockfile.unwrap_or_else(|| DEFAULT_APP_DIR.join("rsplug.lock.json"));
 
     // パース生産者: walker → sort → 並列パース（spawn_blocking）→ SchedEvent 送信。
     // 完了順に関わらず index を添えて送り、最後に ParsePhaseDone{total} で確定通知する。
@@ -572,6 +591,29 @@ async fn app() -> Result<(), Error> {
         }
     });
 
+    // Always read the lock file as the baseline. `--locked` uses it to pin
+    // revisions; non-`--locked` runs use it as the starting point for the
+    // output lock file so that entries for plugins not in the config are
+    // preserved.
+    let (locked_map, lockfile_is_current, raw_lock) =
+        match rsplug::LockFile::read(lockfile.as_path()).await {
+            Ok(lock) => {
+                // 全キーを canonical identity に正規化（旧形式の生 URL キーを含む）。
+                // 以降の get/insert/remove はすべて canonical キーで行う。
+                let normalized = lock.clone().normalize_keys()?;
+                let lockfile_is_current = lock.version == "2" && lock.locked == normalized.locked;
+                let rsplug::LockFile { locked: map, .. } = normalized;
+                if locked {
+                    msg(Message::DetectLockFile(lockfile.clone()));
+                }
+                (map, lockfile_is_current, lock.locked)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (BTreeMap::new(), false, BTreeMap::new())
+            }
+            Err(e) => return Err(e.into()),
+        };
+
     // Don't start speculative EARLY jobs until the complete selector and
     // overlay set is known. Ordinary full runs retain streaming resolution.
     let parse_rx = if partial || overrides.is_some() {
@@ -599,6 +641,7 @@ async fn app() -> Result<(), Error> {
             prior.as_deref(),
             DEFAULT_REPOCACHE_DIR.as_path(),
             mode,
+            &locked_map,
         )
         .await?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -610,29 +653,6 @@ async fn app() -> Result<(), Error> {
     } else {
         parse_rx
     };
-
-    // Always read the lock file as the baseline. `--locked` uses it to pin
-    // revisions; non-`--locked` runs use it as the starting point for the
-    // output lock file so that entries for plugins not in the config are
-    // preserved.
-    let (locked_map, lockfile_is_current, raw_lock) =
-        match rsplug::LockFile::read(lockfile.as_path()).await {
-            Ok(lock) => {
-                // 全キーを canonical identity に正規化（旧形式の生 URL キーを含む）。
-                // 以降の get/insert/remove はすべて canonical キーで行う。
-                let normalized = lock.clone().normalize_keys()?;
-                let lockfile_is_current = lock.version == "2" && lock.locked == normalized.locked;
-                let rsplug::LockFile { locked: map, .. } = normalized;
-                if locked {
-                    msg(Message::DetectLockFile(lockfile.clone()));
-                }
-                (map, lockfile_is_current, lock.locked)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (BTreeMap::new(), false, BTreeMap::new())
-            }
-            Err(e) => return Err(e.into()),
-        };
 
     let initial_locked_map = locked_map.clone();
     let locked_map = Arc::new(locked_map);
@@ -707,8 +727,8 @@ async fn app() -> Result<(), Error> {
     });
 
     // Install the packages into the packpath.
-    state
-        .install_locked(&transaction)
+    let published = state
+        .install_locked(transaction)
         .await
         .map_err(rsplug::Error::Io)?;
 
@@ -735,7 +755,7 @@ async fn app() -> Result<(), Error> {
         if partial || overrides.is_some() {
             // Preserve even legacy spellings for untouched entries.
             if merged_locked == initial_locked_map {
-                return Ok(());
+                return Ok(published);
             }
             let mut output = raw_lock;
             output.retain(|key, old| {
@@ -756,7 +776,7 @@ async fn app() -> Result<(), Error> {
             desired_lock.write(lockfile.as_path()).await?;
         }
     }
-    Ok(())
+    Ok(published)
 }
 
 /// 1 プラグインの LATE 相成功ペイロード（`run_load_late` の成功値）。

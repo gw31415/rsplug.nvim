@@ -1,7 +1,10 @@
 //! The default entry is the only publication pointer. A generation owns
 //! its plan, frozen inputs, loader and a view of its immutable packages.
 use super::*;
-use crate::rsplug::perf::{self, PerfOp};
+use crate::rsplug::{
+    perf::{self, PerfOp},
+    util::hash::digest_hash_hex_string as digest,
+};
 use tokio::fs;
 
 const RETAIN_GENERATIONS: usize = 64;
@@ -52,23 +55,35 @@ async fn current(root: &Path) -> io::Result<Option<String>> {
     Ok(Some(id.to_owned()))
 }
 
-async fn plan_at(root: &Path, id: &str) -> io::Result<GenerationPlan> {
+// The rendered entry embeds the generation ID. Keep its checksum outside
+// the ID's preimage, so a newer binary can verify an older loader verbatim.
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    #[serde(flatten)]
+    plan: GenerationPlan,
+    init_hash: String,
+}
+
+async fn manifest_at(root: &Path, id: &str) -> io::Result<Manifest> {
     let bytes = fs::read(root.join(generation(id)).join("manifest.json")).await?;
-    let plan: GenerationPlan = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if plan.id() != id {
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if manifest.plan.id() != id {
         return Err(bad(format!("invalid generation manifest for {id}")));
     }
-    Ok(plan)
+    Ok(manifest)
 }
 
 pub(crate) async fn generation_inputs(root: &Path, id: &str) -> io::Result<Vec<u8>> {
     if !is_generation_name(id) {
         return Err(bad("invalid generation id"));
     }
+    let manifest = manifest_at(root, id).await?;
+    verified_inputs(root, id, &manifest.plan).await
+}
+
+async fn verified_inputs(root: &Path, id: &str, plan: &GenerationPlan) -> io::Result<Vec<u8>> {
     let inputs = fs::read(root.join(generation(id)).join("inputs.json")).await?;
-    if crate::rsplug::util::hash::digest_hash_hex_string(&inputs)
-        != plan_at(root, id).await?.inputs_hash
-    {
+    if digest(&inputs) != plan.inputs_hash {
         return Err(bad(format!("invalid selection for generation {id}")));
     }
     Ok(inputs)
@@ -179,17 +194,22 @@ pub(super) async fn generation_is_current(
 ) -> bool {
     let id = plan.id();
     let dir = root.join(generation(&id));
+    let Ok(init) = render_init(root, &id, &plan.control_ids) else {
+        return false;
+    };
     current(root).await.ok().flatten().as_ref() == Some(&id)
         && registry(root)
             .await
             .is_ok_and(|ids| ids.first() == Some(&id))
-        && plan_at(root, &id).await.is_ok_and(|saved| saved == *plan)
+        && manifest_at(root, &id)
+            .await
+            .is_ok_and(|saved| saved.plan == *plan && digest(&init) == saved.init_hash)
         && fs::read(dir.join("inputs.json"))
             .await
             .is_ok_and(|saved| saved == inputs)
-        && fs::read(dir.join("init.lua")).await.is_ok_and(|saved| {
-            render_init(root, &id, &plan.control_ids).is_ok_and(|lua| lua == saved)
-        })
+        && fs::read(dir.join("init.lua"))
+            .await
+            .is_ok_and(|saved| saved == init)
         && valid_packages(root, &id, plan).await
 }
 
@@ -214,17 +234,18 @@ pub(super) async fn publish_generation(
 
     perf::failpoint("generation_metadata_before")?;
     perf::incr(PerfOp::GenerationManifestWrite);
+    let init = render_init(root, &id, &plan.control_ids)?;
+    let manifest = Manifest {
+        plan: plan.clone(),
+        init_hash: digest(&init),
+    };
     fs::write(
         staged.join("manifest.json"),
-        serde_json::to_vec(plan).map_err(io::Error::other)?,
+        serde_json::to_vec(&manifest).map_err(io::Error::other)?,
     )
     .await?;
     fs::write(staged.join("inputs.json"), inputs).await?;
-    fs::write(
-        staged.join("init.lua"),
-        render_init(root, &id, &plan.control_ids)?,
-    )
-    .await?;
+    fs::write(staged.join("init.lua"), init).await?;
     perf::failpoint("generation_metadata_after")?;
     fs::create_dir_all(root.join("generations")).await?;
     if fs::try_exists(&dir).await? {
@@ -404,18 +425,26 @@ impl Retained {
     }
 
     async fn info(&self, root: &Path, id: &str) -> io::Result<GenerationInfo> {
-        let plan = plan_at(root, id).await?;
         let entry = root.join(generation(id)).join("init.lua");
         let published = fs::metadata(&entry)
             .await
             .ok()
             .and_then(|m| m.modified().ok());
-        let bootable = fs::read(entry).await.is_ok_and(|s| !s.is_empty())
-            && valid_packages(root, id, &plan).await;
+        let (packages, bootable) = match manifest_at(root, id).await {
+            Ok(manifest) => {
+                let intact = fs::read(entry)
+                    .await
+                    .is_ok_and(|bytes| digest(&bytes) == manifest.init_hash)
+                    && verified_inputs(root, id, &manifest.plan).await.is_ok()
+                    && valid_packages(root, id, &manifest.plan).await;
+                (manifest.plan.entries.len(), intact)
+            }
+            Err(_) => (0, false),
+        };
         Ok(GenerationInfo {
             id: id.to_owned(),
             current: self.current.as_deref() == Some(id),
-            packages: plan.entries.len(),
+            packages,
             bootable,
             published,
             in_use: self.leases.get(id).copied().unwrap_or(0),
@@ -502,7 +531,6 @@ pub async fn remove_alias(root: &Path, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// One reachability calculation for both generation views and the package store.
 // No reader ever creates the leases directory. Claim it with rmdir so a
 // reader starting *after* the retention scan either pins the view or fails
 // before loading any package. A missing directory also covers interrupted GC.
@@ -515,12 +543,19 @@ async fn claim_unused(dir: &Path) -> io::Result<bool> {
     }
 }
 
+impl InstallLock {
+    pub(crate) async fn prune_local(&self) -> io::Result<()> {
+        let kept = Retained::read(&self.root).await?;
+        crate::rsplug::selection::prune_snapshots(&self.root, &kept.ids).await
+    }
+}
+
 /// If a protected manifest cannot be read, do not guess which packages to delete.
 pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
     let mut kept = Retained::read(root).await?;
     let mut packages = HashSet::new();
     for id in &kept.ids {
-        let plan = plan_at(root, id).await?;
+        let plan = manifest_at(root, id).await?.plan;
         perf::incr(PerfOp::RetentionManifestRead);
         packages.extend(plan.entries);
     }
@@ -531,7 +566,7 @@ pub(super) async fn collect_generations(root: &Path) -> io::Result<()> {
         };
         if is_generation_name(&id) && !kept.ids.contains(&id) && dir.file_type().await?.is_dir() {
             if !claim_unused(&dir.path()).await? {
-                packages.extend(plan_at(root, &id).await?.entries);
+                packages.extend(manifest_at(root, &id).await?.plan.entries);
                 kept.ids.push(id);
                 continue;
             }
@@ -598,6 +633,30 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(claim_unused(dir).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn damaged_views_are_reported_but_never_pinned_or_activated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let old = publish(root, &"a".repeat(32), b"[1]").await;
+        let new = publish(root, &"b".repeat(32), b"[2]").await;
+        for (file, stale) in [
+            ("inputs.json", "[]"),
+            ("init.lua", "return true"),
+            ("manifest.json", "{}"),
+        ] {
+            let path = root.join(generation(&old)).join(file);
+            let intact = fs::read(&path).await.unwrap();
+            fs::write(&path, stale).await.unwrap();
+            let listed = list_generations(root).await.unwrap();
+            assert!(listed[0].bootable && !listed[1].bootable, "{file}");
+            assert!(set_alias(root, "broken", Some(&old)).await.is_err());
+            assert!(switch_generation(root, &old).await.is_err());
+            assert_eq!(current(root).await.unwrap().as_ref(), Some(&new));
+            fs::write(path, intact).await.unwrap();
+        }
+        assert!(switch_generation(root, &old).await.unwrap().current);
     }
 
     #[tokio::test]

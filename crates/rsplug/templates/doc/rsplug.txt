@@ -139,6 +139,8 @@ Options:
         Select a plugin by name or repository. Repeat as needed. Other
         plugins retain their published snapshots. --install includes
         missing dependencies; --update alone requires them to be installed.
+        Names sharing a remote share one lock entry. Select them together
+        to refresh an existing pin without splitting those versions.
 
     --overrides <FILE>
         Map plugin names to local directories in a [local] TOML table.
@@ -147,8 +149,9 @@ Options:
 
     --locked
         Use the full commit revisions recorded in the lock file.  No remote
-        revision resolution is performed.  Every configured repository must
-        have a valid lock entry.  Conflicts with `--update`.
+        revision resolution is performed.  Each selected remote and newly
+        acquired remote dependency needs a valid pin. Local overrides
+        and retained snapshots do not. Conflicts with `--update`.
 
     --lockfile <LOCKFILE>
         Use this JSON lock file instead of the default
@@ -779,7 +782,9 @@ For backward compatibility, keys from an older lockfile written with raw URLs
 are normalized on read.  Two keys that collapse to one canonical identity must
 record the same revision; conflicting revisions are an error.
 
-Every non-locked run writes the lockfile atomically through a temporary file.
+Non-locked runs atomically replace the lockfile only when needed. Partial
+runs leave unselected pins untouched. Local overrides never change their
+remote pins.
 Existing entries are used as the baseline, then configured repositories are
 replaced by their resolved commits.  A configured repository that is skipped
 because it has no usable cache is removed from the output lock map.  Entries
@@ -956,7 +961,7 @@ If a plugin is not present:
   - verify either `start = true`, an explicit trigger, or a matching automatic
     Lua module root.
 
-If `--locked` fails, check that every configured repository has a lock entry
+If `--locked` fails, check that each selected remote has a lock entry
 with a full 40-character commit and that the repository can be materialized.
 Run once without `--locked` to create/update the lockfile, then commit it for
 CI.

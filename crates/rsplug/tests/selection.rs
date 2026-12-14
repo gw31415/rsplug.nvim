@@ -55,7 +55,10 @@ fn repo(home: &Path, name: &str, value: &str) -> String {
                 .success()
         );
     }
-    format!("file://{}", root.display())
+    {
+        let path = root.to_string_lossy().replace('\\', "/");
+        format!("file:///{}", path.trim_start_matches('/'))
+    }
 }
 
 fn locked(home: &Path) -> serde_json::Value {
@@ -250,6 +253,7 @@ fn an_unselected_alias_protects_the_shared_lock_even_when_absent_from_the_config
     let two = format!("[[plugins]]\nname='two'\nrepo={remote:?}\nstart=true\n");
     let config = home.join("plugins.toml");
     fs::write(&config, format!("{one}{two}")).unwrap();
+    run(home, &["-i", "-p", "one"], true);
     run(home, &["-i"], true);
     let before = locked(home);
     let init = home.join(".cache/rsplug/init.lua");
@@ -257,18 +261,68 @@ fn an_unselected_alias_protects_the_shared_lock_even_when_absent_from_the_config
     fs::rename(home.join("upstream"), home.join("offline")).unwrap();
     for spec in [format!("{one}{two}"), one.clone()] {
         fs::write(&config, spec).unwrap();
-        let outcome = run(home, &["-u", "-p", "one"], false);
-        let error = String::from_utf8_lossy(&outcome.stderr);
-        assert!(
-            error.contains("shares a lock entry with unselected plugin two"),
-            "{error}"
-        );
-        assert_eq!(locked(home), before);
-        assert_eq!(fs::read_link(&init).unwrap(), active);
+        for flag in ["-i", "-u"] {
+            let outcome = run(home, &[flag, "-p", "one"], false);
+            let error = String::from_utf8_lossy(&outcome.stderr);
+            assert!(
+                error.contains("shares a lock entry with unselected plugin two"),
+                "{error}"
+            );
+            assert_eq!(locked(home), before);
+            assert_eq!(fs::read_link(&init).unwrap(), active);
+        }
     }
     fs::rename(home.join("offline"), home.join("upstream")).unwrap();
     repo(home, "upstream", "v2");
     fs::write(config, format!("{one}{two}")).unwrap();
     run(home, &["-u", "-p", "one", "-p", "two"], true);
     assert_ne!(locked(home), before);
+}
+
+#[test]
+fn failed_overlays_and_interrupted_staging_leave_no_unowned_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("checkout/plugin");
+    fs::create_dir_all(&source).unwrap();
+    let config = home.join("plugins.toml");
+    let overlay = home.join("dev.toml");
+    let spec = "[[plugins]]\nname='demo'\nrepo='file:///not-fetched'\nstart=true\n";
+    let file = source.join("dev.lua");
+    fs::write(&config, spec).unwrap();
+    fs::write(&overlay, "[local]\ndemo='checkout'\n").unwrap();
+    fs::write(&file, "return 0").unwrap();
+    let args = ["-i", "--overrides", "dev.toml"];
+    run(home, &args, true);
+    let root = home.join(".cache/rsplug");
+    let store = root.join("repos/.local");
+    let before = fs::read_link(root.join("init.lua")).unwrap();
+    let snapshot = fs::read_dir(&store)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(
+        &config,
+        format!("{spec}[[plugins]]\nname='missing'\nrepo='file:///not-fetched-either'\n"),
+    )
+    .unwrap();
+    fs::write(&overlay, "[local]\ndemo='checkout'\nmissing='not-there'\n").unwrap();
+    for n in 1..=3 {
+        fs::write(&file, format!("return {n}")).unwrap();
+        run(home, &args, false);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+        assert!(snapshot.is_dir());
+        assert_eq!(fs::read_link(root.join("init.lua")).unwrap(), before);
+    }
+    fs::create_dir(store.join(".capture-Zz0123")).unwrap();
+    fs::create_dir(store.join("f".repeat(32))).unwrap();
+    fs::write(config, spec).unwrap();
+    fs::write(overlay, "[local]\ndemo='checkout'\n").unwrap();
+    fs::write(file, "return 0").unwrap();
+    run(home, &args, true);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert!(snapshot.is_dir());
+    assert_eq!(fs::read_link(root.join("init.lua")).unwrap(), before);
 }

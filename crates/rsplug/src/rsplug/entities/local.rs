@@ -38,7 +38,9 @@ pub(super) async fn capture(
     }
     let ignore = merge.ignore.clone();
     tokio::task::spawn_blocking(move || {
-        let temp = tempfile::tempdir_in(&store)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".capture-")
+            .tempdir_in(&store)?;
         let mut digest = Xxh3::new();
         let mut stack = vec![PathBuf::new()];
         let mut buf = [0; 64 * 1024];
