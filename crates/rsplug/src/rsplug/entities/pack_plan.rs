@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicU8, Ordering as AtomicOrdering},
     },
 };
 
@@ -1053,129 +1053,78 @@ async fn symlink_file(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io:
     tokio::fs::symlink_file(original, link).await
 }
 
-/// staging ディレクトリ名の衝突を避ける単調カウンタ（PID と組み合わせる）。
-static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// 新世代を構築する一時ディレクトリ。
-/// `.staging-<control_id>-<pid>-<nonce>/` 配下にパッケージを置き、
-/// 公開（`opt/` への rename）されるまで Neovim からは参照されない。失敗時は丸ごと破棄できる。
-fn staging_root(gen_root: &Path, control_id: &str) -> PathBuf {
-    let nonce = STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
-    gen_root.join(format!(
-        ".staging-{}-{}-{}",
-        control_id,
-        std::process::id(),
-        nonce
-    ))
-}
-
-struct StagingGuard(PathBuf);
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        // This is intentionally scoped to the staging root owned by this run.
-        // Cleanup is best-effort because the process may be exiting after an error.
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 enum StageKind {
     Publication,
     Checkout,
 }
 
 impl StageKind {
-    fn accepts(&self, name: &str) -> bool {
+    fn prefix(&self) -> &'static str {
         match self {
-            Self::Publication => name.starts_with(".staging-"),
-            Self::Checkout => name
-                .strip_prefix(".staging-checkout-")
-                .and_then(|rest| rest.split_once('-'))
-                .is_some_and(|(pid, nonce)| {
-                    pid.parse::<i32>().is_ok_and(|p| p > 0)
-                        && nonce.len() == 12
-                        && nonce.bytes().all(|b| b.is_ascii_alphanumeric())
-                }),
+            Self::Publication => ".staging-publication-",
+            Self::Checkout => ".staging-checkout-",
+        }
+    }
+
+    async fn create(self, root: &Path) -> io::Result<tempfile::TempDir> {
+        // Cache misses only. Never reuse a path from an earlier run of this PID.
+        #[cfg(unix)]
+        self.reap_abandoned(root).await;
+        let pid = std::process::id();
+        let stage = tempfile::Builder::new()
+            .prefix(&format!("{}{pid}-", self.prefix()))
+            .rand_bytes(12)
+            .tempdir_in(root)?;
+        #[cfg(unix)]
+        tokio::fs::write(stage.path().join(".lease"), pid.to_string()).await?;
+        Ok(stage)
+    }
+
+    #[cfg(unix)]
+    async fn reap_abandoned(&self, root: &Path) {
+        // Publication shares the cache root with user files. Age and a
+        // staging-like name alone do not identify an abandoned rsplug tree.
+        let Ok(mut rd) = tokio::fs::read_dir(root).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name();
+            let Some((owner, nonce)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(self.prefix()))
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            let Ok(pid) = owner.parse::<i32>() else {
+                continue;
+            };
+            if pid <= 0
+                || owner != pid.to_string()
+                || nonce.len() != 12
+                || !nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+                || !entry.file_type().await.is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            let lease = entry.path().join(".lease");
+            if tokio::fs::symlink_metadata(&lease)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() == owner.len() as u64)
+                && tokio::fs::read_to_string(&lease)
+                    .await
+                    .is_ok_and(|s| s == owner)
+                && unsafe { libc::kill(pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            }
         }
     }
 }
 
 pub(crate) async fn checkout_stage(worktrees: &Path) -> io::Result<tempfile::TempDir> {
-    // Only on an actual cache miss. A peer may be acquiring another build
-    // variant, so a directory name alone is never proof that it is abandoned.
-    cleanup_stale_staging(worktrees, StageKind::Checkout).await;
-    let pid = std::process::id();
-    let stage = tempfile::Builder::new()
-        .prefix(&format!(".staging-checkout-{pid}-"))
-        .rand_bytes(12)
-        .tempdir_in(worktrees)?;
-    tokio::fs::write(stage.path().join(".lease"), pid.to_string()).await?;
-    Ok(stage)
-}
-
-async fn cleanup_stale_staging(gen_root: &Path, kind: StageKind) {
-    const STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-    let Ok(mut rd) = tokio::fs::read_dir(gen_root).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        if let Some(name) = entry.file_name().to_str()
-            && kind.accepts(name)
-            && entry.file_type().await.is_ok_and(|t| t.is_dir())
-        {
-            let lease = entry.path().join(".lease");
-            let owner_status = if tokio::fs::symlink_metadata(&lease)
-                .await
-                .is_ok_and(|t| t.is_file())
-                && let Ok(contents) = tokio::fs::read_to_string(&lease).await
-                && let Ok(pid) = contents.trim().parse::<i32>()
-                && pid > 0
-            {
-                if matches!(kind, StageKind::Checkout)
-                    && !name.starts_with(&format!(".staging-checkout-{pid}-"))
-                {
-                    continue;
-                }
-                #[cfg(unix)]
-                {
-                    // A live owner keeps its private staging tree. A stale owner
-                    // (including a crashed process) may be reclaimed next run.
-                    Some(
-                        unsafe { libc::kill(pid, 0) == 0 }
-                            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
-                    )
-                }
-                #[cfg(not(unix))]
-                {
-                    None
-                }
-            } else {
-                None
-            };
-            if owner_status == Some(true) {
-                continue;
-            }
-            if owner_status == Some(false) {
-                let _ = tokio::fs::remove_dir_all(entry.path()).await;
-                continue;
-            }
-            if matches!(kind, StageKind::Checkout) {
-                continue;
-            }
-            // A missing or unreadable lease is not proof that a process is
-            // gone. Reclaim it only after the documented age threshold.
-            let old_enough = tokio::fs::metadata(entry.path())
-                .await
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= STAGING_MAX_AGE);
-            if !old_enough {
-                continue;
-            }
-            let _ = tokio::fs::remove_dir_all(entry.path()).await;
-        }
-    }
+    StageKind::Checkout.create(worktrees).await
 }
 
 /// 並行 rsplug 実行による publish 競合を直列化するための排他ロック（Unix）。
@@ -2109,19 +2058,9 @@ impl PackPlan {
         // 公開する（publication 失敗が公開ツリーを壊さないようにする）。
         // A true no-op has already returned above, so stale staging cleanup is
         // not part of the no-op mutation/probe path.
-        cleanup_stale_staging(&gen_root, StageKind::Publication).await;
-        let staging_control_id = control_ids
-            .first()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "none".to_string());
-        let staging = staging_root(&gen_root, &staging_control_id);
-        tokio::fs::create_dir_all(staging.join("opt")).await?;
-        tokio::fs::write(
-            staging.join(".lease"),
-            std::process::id().to_string().as_bytes(),
-        )
-        .await?;
-        let _staging_guard = StagingGuard(staging.clone());
+        let stage = StageKind::Publication.create(&gen_root).await?;
+        let staging = stage.path();
+        tokio::fs::create_dir(staging.join("opt")).await?;
         // copy 予算 min(16, max(2, CPU*2))。entry（パッケージ単位の yank）の fan-out 上限。
         // 旧実装は AdaptiveSemaphore::new()（上限256）で copy が過剰 fan-out していたのを抑える。
         // leaf コピーの fan-out は copy_tree 内で COPY_LEAF で別途抑える（Phase 1）。
@@ -2195,7 +2134,7 @@ impl PackPlan {
         while let Some(result) = package_workers.join_next().await {
             result.map_err(|e| io::Error::other(format!("package worker join failed: {e}")))??;
         }
-        run_staged_helptags(&staging).await?;
+        run_staged_helptags(staging).await?;
         // The compatibility filesystem scan is also private planning work and
         // must not extend the publication lock window.
         let ftplugin_index = match inventory_ftplugin_index {
@@ -2219,7 +2158,6 @@ impl PackPlan {
             &inputs,
         );
         if generation_is_current(&gen_root, &plan, &inputs).await {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
             msg(Message::InstallDone);
             return Ok(false);
         }
@@ -2250,7 +2188,7 @@ impl PackPlan {
             }
         }
 
-        publish_generation(&gen_root, &plan, &inputs, &staging).await?;
+        publish_generation(&gen_root, &plan, &inputs, staging).await?;
         // Retire directories and collect packages under the same lock: a second
         // publisher must never race a stale reachability snapshot.
         collect_generations(&gen_root).await?;
@@ -3622,7 +3560,6 @@ mod tests {
         synth(HowToPlaceFiles::CopyEachFile(files))
     }
 
-    /// `` 配下に `.staging-*` が残っていないか。
     fn no_staging_dirs(gen_root: &Path) -> bool {
         let Ok(mut rd) = std::fs::read_dir(gen_root) else {
             return true;
@@ -3873,7 +3810,7 @@ mod tests {
                 .unwrap(),
             before
         );
-        assert!(!dir.path().join(".staging-none").exists());
+        assert!(no_staging_dirs(dir.path()));
     }
 
     #[cfg(unix)]
@@ -3908,27 +3845,30 @@ mod tests {
         );
     }
 
-    /// install 入口で前回クラッシュの `.staging-*` 残骸が掃除される。
+    #[cfg(unix)]
     #[tokio::test]
-    async fn install_cleans_stale_staging_dirs() {
+    async fn publication_does_not_claim_unrelated_or_live_cache_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let packpath = dir.path().to_path_buf();
-        let genpath = packpath.clone();
-        std::fs::create_dir_all(genpath.join(".staging-leftover/opt")).unwrap();
-        std::fs::write(genpath.join(".staging-leftover/opt/junk"), b"x").unwrap();
-        // An explicitly dead owner is reclaimable immediately; an unleased
-        // recent directory is intentionally preserved by the stale cleaner.
-        std::fs::write(genpath.join(".staging-leftover/.lease"), b"999999999").unwrap();
-
-        // プラグインが空でも install 入口の staging 掃除は走る。
-        let state = PackPlan::new();
-        state.install(&packpath).await.unwrap();
-
-        assert!(
-            !genpath.join(".staging-leftover").exists(),
-            "stale staging must be cleaned at install entry"
-        );
-        assert!(no_staging_dirs(&genpath));
+        let root = dir.path();
+        let live = StageKind::Publication.create(root).await.unwrap();
+        let old = root.join(".staging-notes");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("keep"), b"mine").unwrap();
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let unrelated = root.join(".staging-other");
+        let wrong_owner = root.join(".staging-publication-999999998-Aa1234Ber789");
+        let dead = root.join(".staging-publication-999999999-Aa1234Ber789");
+        for p in [&unrelated, &wrong_owner, &dead] {
+            std::fs::create_dir(p).unwrap();
+            std::fs::write(p.join(".lease"), b"999999999").unwrap();
+        }
+        PackPlan::new().install(root).await.unwrap();
+        assert!(!dead.exists());
+        assert!(live.path().is_dir() && unrelated.is_dir() && wrong_owner.is_dir());
+        assert_eq!(std::fs::read(old.join("keep")).unwrap(), b"mine");
     }
 
     /// 別パッケージの copy 失敗で install が Err になっても、公開済み世代は破壊されない。

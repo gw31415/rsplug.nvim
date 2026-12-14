@@ -817,7 +817,7 @@ The loader prepends the generation directory to 'packpath' and starts its
 control package if present. Installations with no plugins use the same layout.
 
 Publication is atomic.  rsplug builds each new generation under a private
-staging directory `.staging-*` and never modifies the published
+staging directory `.staging-publication-*` and never modifies the published
 `opt/` while copying.  Only after all packages, manifests, and the loader are
 written does it `rename` the new packages into `opt/` and swap `init.lua` via a
 temp-symlink `rename`.  A failure before that swap leaves the previous
