@@ -405,6 +405,7 @@ struct BuildKey {
 
 #[derive(Default)]
 pub struct SnapshotCatalogCache {
+    pub(super) ready: tokio::sync::Mutex<HashMap<String, selection::Snapshot>>,
     inner: tokio::sync::Mutex<HashMap<String, Arc<SnapshotCatalog>>>,
     inventories: tokio::sync::Mutex<HashMap<PathBuf, InventoryCell>>,
     resolutions: tokio::sync::Mutex<HashMap<ResolutionKey, ResolutionCell>>,
@@ -813,7 +814,13 @@ impl Plugin {
         }
         let cachedirs = plugins
             .iter()
-            .map(|plug| plug.cache.repo.as_ref().map(RepoSource::default_cachedir))
+            .map(|plug| {
+                plug.cache
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.root.clone())
+                    .or_else(|| plug.cache.repo.as_ref().map(RepoSource::default_cachedir))
+            })
             .collect::<Vec<_>>();
 
         let nodes = plugins
@@ -1154,6 +1161,26 @@ impl Plugin {
         };
 
         match early {
+            EarlyOutcome::ScriptOnly if self.cache.snapshot.is_some() => {
+                let snapshot = self.cache.snapshot.expect("snapshot present");
+                let loaded = assembly::assemble_loaded_plugin(
+                    &Arc::from(cache_dir.join(&snapshot.root)),
+                    &snapshot.identity(),
+                    catalogs,
+                    self.cache.dotgit,
+                    &self.merge,
+                    self.lazy_type,
+                    self.source_name,
+                    self.script,
+                    self.order,
+                    self.merge_enabled,
+                    false,
+                    false,
+                    &self.id,
+                )
+                .await?;
+                Ok(Some((loaded, None)))
+            }
             EarlyOutcome::ScriptOnly => {
                 // script-only（repo 無し）: order/lazy_type は resolve 確定済みなので plugin_id 安定。
                 let Plugin {
@@ -1220,12 +1247,14 @@ impl Plugin {
                     script,
                     merge,
                     dependency_cachedirs,
+                    id,
                     merge_enabled,
                     order,
                     ..
                 } = self;
                 let CacheConfig {
                     repo: _,
+                    snapshot: _,
                     dotgit,
                     build,
                     lua_build,
@@ -1456,9 +1485,16 @@ impl Plugin {
                 // --- ステージ6: LoadedPlugin 構築（plugin_id 決定の核心） ---
                 // filesource/entries/lazy_type 合成/FileItem 構築/通知は assemble_loaded_plugin 内へ
                 // 抽出した。計算式・順序は旧インライン実装と完全同一（plugin_id 安定性）。
+                let relative = snapshot_root_path
+                    .strip_prefix(cache_dir)
+                    .map_err(std::io::Error::other)?
+                    .to_path_buf();
+                let snapshot = selection::Snapshot::new(relative, &identity);
+                let runtime_identity = snapshot.identity();
+                catalogs.ready.lock().await.insert(id, snapshot);
                 let loaded = assembly::assemble_loaded_plugin(
                     &snapshot_root_path,
-                    &identity,
+                    &runtime_identity,
                     catalogs,
                     dotgit,
                     &merge,
@@ -2359,6 +2395,16 @@ async fn build_runtimepaths(
     out.push(own.to_path_buf());
     for dep_cachedir in dependency_cachedirs {
         let dep_root = cache_dir.join(dep_cachedir);
+        if dep_cachedir.starts_with(".local")
+            || dep_cachedir
+                .parent()
+                .is_some_and(|parent| parent.ends_with("worktrees"))
+        {
+            if seen.insert(dep_root.clone()) {
+                out.push(dep_root);
+            }
+            continue;
+        }
         let canonical = cachedir_to_canonical(dep_cachedir);
         let catalog = catalogs.get(dep_root, canonical).await;
         if let Some(dep_snap) = catalog.latest_dir().await

@@ -32,6 +32,12 @@ struct Args {
     /// Access remote and update repositories
     #[usage(short, long, conflicts("--locked"))]
     update: bool,
+    /// Limit install/update to this repository or name (repeatable)
+    #[usage(short = 'p', long, var, value_name = "NAME")]
+    plugin: Vec<String>,
+    /// Read local checkout overrides from a separate TOML file
+    #[usage(long, value_name = "FILE")]
+    overrides: Option<PathBuf>,
     /// Fix the repo version with rev in the lockfile
     #[usage(long)]
     locked: bool,
@@ -442,6 +448,8 @@ async fn app() -> Result<(), Error> {
         update,
         lockfile,
         locked,
+        plugin: selectors,
+        overrides,
         watch,
         completion: _,
         man: _,
@@ -452,8 +460,20 @@ async fn app() -> Result<(), Error> {
         config_files,
     } = Args::parse();
 
+    let partial = !selectors.is_empty();
+    if partial && !install && !update {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "-p requires --install or --update",
+        )
+        .into());
+    }
     if watch {
-        return watch_config_files(config_files).await;
+        let mut watched = config_files;
+        if let Some(file) = &overrides {
+            watched.push(file.to_string_lossy().into_owned());
+        }
+        return watch_config_files(watched).await;
     }
 
     let mode = RunMode::from_flags(install, update, locked);
@@ -465,6 +485,9 @@ async fn app() -> Result<(), Error> {
     // touch the dir and then fail with ENOENT when writing the lockfile or the
     // packpath below.
     tokio::fs::create_dir_all(DEFAULT_APP_DIR.as_path()).await?;
+    // A partial plan reads both the active generation and lockfile. Serialize
+    // read-modify-publish, not just the final symlink replacement.
+    let transaction = rsplug::pack_plan::acquire_install_lock(DEFAULT_APP_DIR.as_path()).await?;
 
     // パース生産者: walker → sort → 並列パース（spawn_blocking）→ SchedEvent 送信。
     // 完了順に関わらず index を添えて送り、最後に ParsePhaseDone{total} で確定通知する。
@@ -549,25 +572,67 @@ async fn app() -> Result<(), Error> {
         }
     });
 
+    // Don't start speculative EARLY jobs until the complete selector and
+    // overlay set is known. Ordinary full runs retain streaming resolution.
+    let parse_rx = if partial || overrides.is_some() {
+        let mut rx = parse_rx;
+        let mut files = BTreeMap::new();
+        loop {
+            match rx.recv().await {
+                Some(SchedEvent::Parsed { index, config }) => {
+                    files.insert(index, config);
+                }
+                Some(SchedEvent::ParsePhaseDone { .. }) => break,
+                Some(SchedEvent::ParseError(e)) => return Err(e),
+                None => return Err(std::io::Error::other("config parser stopped").into()),
+            }
+        }
+        let prior = if partial {
+            rsplug::pack_plan::current_inputs(DEFAULT_APP_DIR.as_path()).await?
+        } else {
+            None
+        };
+        let config = rsplug::selection::plan(
+            files.into_values().sum(),
+            &selectors,
+            overrides.as_deref(),
+            prior.as_deref(),
+            DEFAULT_REPOCACHE_DIR.as_path(),
+            install,
+        )
+        .await?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(SchedEvent::Parsed { index: 0, config })
+            .expect("scheduler receiver alive");
+        tx.send(SchedEvent::ParsePhaseDone { total: 1 })
+            .expect("scheduler receiver alive");
+        rx
+    } else {
+        parse_rx
+    };
+
     // Always read the lock file as the baseline. `--locked` uses it to pin
     // revisions; non-`--locked` runs use it as the starting point for the
     // output lock file so that entries for plugins not in the config are
     // preserved.
-    let (locked_map, lockfile_is_current) = match rsplug::LockFile::read(lockfile.as_path()).await {
-        Ok(lock) => {
-            // 全キーを canonical identity に正規化（旧形式の生 URL キーを含む）。
-            // 以降の get/insert/remove はすべて canonical キーで行う。
-            let normalized = lock.clone().normalize_keys()?;
-            let lockfile_is_current = lock.version == "2" && lock.locked == normalized.locked;
-            let rsplug::LockFile { locked: map, .. } = normalized;
-            if locked {
-                msg(Message::DetectLockFile(lockfile.clone()));
+    let (locked_map, lockfile_is_current, raw_lock) =
+        match rsplug::LockFile::read(lockfile.as_path()).await {
+            Ok(lock) => {
+                // 全キーを canonical identity に正規化（旧形式の生 URL キーを含む）。
+                // 以降の get/insert/remove はすべて canonical キーで行う。
+                let normalized = lock.clone().normalize_keys()?;
+                let lockfile_is_current = lock.version == "2" && lock.locked == normalized.locked;
+                let rsplug::LockFile { locked: map, .. } = normalized;
+                if locked {
+                    msg(Message::DetectLockFile(lockfile.clone()));
+                }
+                (map, lockfile_is_current, lock.locked)
             }
-            (map, lockfile_is_current)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), false),
-        Err(e) => return Err(e.into()),
-    };
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (BTreeMap::new(), false, BTreeMap::new())
+            }
+            Err(e) => return Err(e.into()),
+        };
 
     let initial_locked_map = locked_map.clone();
     let locked_map = Arc::new(locked_map);
@@ -615,15 +680,26 @@ async fn app() -> Result<(), Error> {
 
     // スケジューラがパースイベントを消費しつつ load fan-out を統括する。
     // ctx を消費して返るので、ここ以降 locked_map の Arc はスケジューラ内でのみ保持される。
-    let (plugins, lock_infos, remove_canons) =
+    let (plugins, lock_infos, remove_canons, inputs) =
         run_load_scheduler(parse_rx, ctx, token.map(Arc::<str>::from), do_graphql).await?;
     // パース生産者タスクは ParsePhaseDone 送信後に終了しているはず。join して panic を拾う。
     let _ = parse_prod.await;
+    if partial && !remove_canons.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "not installed: {}; include --install",
+                remove_canons.join(", ")
+            ),
+        )
+        .into());
+    }
     let total_count = plugins.len();
 
     // Create PackPlan and load packages into it.
     // doc 盗みはマージ前に行う（doc が source 間マージの対象にならないよう）。
     let mut state = rsplug::PackPlan::new();
+    state.set_inputs(inputs);
     state.load(plugins);
     msg(Message::MergeFinished {
         total: total_count,
@@ -632,7 +708,7 @@ async fn app() -> Result<(), Error> {
 
     // Install the packages into the packpath.
     state
-        .install(DEFAULT_APP_DIR.as_path())
+        .install_locked(&transaction)
         .await
         .map_err(rsplug::Error::Io)?;
 
@@ -655,6 +731,22 @@ async fn app() -> Result<(), Error> {
                     rev: resolved_rev,
                 },
             );
+        }
+        if partial || overrides.is_some() {
+            // Preserve even legacy spellings for untouched entries.
+            if merged_locked == initial_locked_map {
+                return Ok(());
+            }
+            let mut output = raw_lock;
+            output.retain(|key, old| {
+                merged_locked.get(&rsplug::util::repo::canonicalize_lock_key(key)) == Some(old)
+            });
+            for (key, entry) in merged_locked {
+                if initial_locked_map.get(&key) != Some(&entry) {
+                    output.insert(key, entry);
+                }
+            }
+            merged_locked = output;
         }
         let desired_lock = rsplug::LockFile {
             version: "2".into(),
@@ -957,6 +1049,7 @@ async fn run_load_scheduler(
         BinaryHeap<rsplug::LoadedPlugin>,
         Vec<(String, String)>,
         Vec<String>,
+        Vec<u8>,
     ),
     Error,
 > {
@@ -1061,6 +1154,7 @@ impl LoadScheduler {
             BinaryHeap<rsplug::LoadedPlugin>,
             Vec<(String, String)>,
             Vec<String>,
+            Vec<u8>,
         ),
         Error,
     > {
@@ -1075,6 +1169,7 @@ impl LoadScheduler {
         let token_str = token.as_deref().unwrap_or("").to_string();
         let mut configs: HashMap<usize, rsplug::Config> = HashMap::new();
         let mut parse_done = false;
+        let mut inputs = None;
         let mut early_tasks: JoinSet<EarlyDone> = JoinSet::new();
         let mut load_tasks: JoinSet<LoadDone> = JoinSet::new();
         let mut chunk_tasks: JoinSet<GraphqlChunkResult> = JoinSet::new();
@@ -1214,6 +1309,7 @@ impl LoadScheduler {
                             .collect::<Vec<_>>()
                             .into_iter()
                             .sum();
+                        inputs = Some(merged.clone());
                         let plugins: Vec<rsplug::Plugin> = rsplug::Plugin::new(merged)?.collect();
                         msg(Message::LoadBegin {
                             total: plugins.len(),
@@ -1612,7 +1708,9 @@ impl LoadScheduler {
         rsplug::propagate_lua_module_triggers(&mut loaded, &node_depends);
         let plugins: BinaryHeap<rsplug::LoadedPlugin> =
             loaded.into_iter().map(|(_, plugin)| plugin).collect();
-        Ok((plugins, lock_infos, remove_canons))
+        let inputs =
+            rsplug::selection::encode(inputs.expect("complete parse"), &ctx.catalogs).await?;
+        Ok((plugins, lock_infos, remove_canons, inputs))
     }
 }
 
@@ -1921,7 +2019,7 @@ mod tests {
             .unwrap();
         drop(parse_tx);
 
-        let (plugins, _locks, _remove) = run_load_scheduler(parse_rx, ctx, None, false)
+        let (plugins, _locks, _remove, _) = run_load_scheduler(parse_rx, ctx, None, false)
             .await
             .unwrap();
 
@@ -1977,7 +2075,7 @@ mod tests {
             .unwrap();
         drop(parse_tx);
 
-        let (plugins, _locks, _remove) = run_load_scheduler(parse_rx, ctx, None, false)
+        let (plugins, _locks, _remove, _) = run_load_scheduler(parse_rx, ctx, None, false)
             .await
             .unwrap();
 
@@ -2024,9 +2122,10 @@ mod tests {
             .unwrap();
         drop(parse_tx);
 
-        let (plugins, _locks, mut remove_canons) = run_load_scheduler(parse_rx, ctx, None, false)
-            .await
-            .unwrap();
+        let (plugins, _locks, mut remove_canons, _) =
+            run_load_scheduler(parse_rx, ctx, None, false)
+                .await
+                .unwrap();
 
         assert!(plugins.is_empty());
         remove_canons.sort();

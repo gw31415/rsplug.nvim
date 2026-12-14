@@ -1,0 +1,206 @@
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn run(home: &Path, args: &[&str], success: bool) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_rsplug"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("RSPLUG_CONFIG_FILES")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .args(args)
+        .arg("plugins.toml")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn repo(home: &Path, name: &str, value: &str) -> String {
+    let root = home.join(name);
+    fs::create_dir_all(root.join("plugin")).unwrap();
+    fs::write(
+        root.join("plugin").join(format!("{name}.lua")),
+        format!("vim.g.{name} = '{value}'\n"),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            value,
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    format!("file://{}", root.display())
+}
+
+fn locked(home: &Path) -> serde_json::Value {
+    let bytes = fs::read(home.join(".cache/rsplug/rsplug.lock.json")).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["locked"].clone()
+}
+
+fn nvim(home: &Path, script: &str) {
+    if Command::new("nvim").arg("--version").output().is_err() {
+        eprintln!("nvim unavailable, skipping editor assertions");
+        return;
+    }
+    let file = home.join("verify.lua");
+    fs::write(
+        &file,
+        format!(
+            r#"
+local ok, why = pcall(function()
+    {script}
+end)
+if not ok then print(why); vim.cmd("cquit 1") end
+vim.cmd("qa!")
+"#
+        ),
+    )
+    .unwrap();
+    let out = Command::new("nvim")
+        .current_dir(home)
+        .env("HOME", home)
+        .env("NVIM_APPNAME", "rsplug-selection-test")
+        .args([
+            "--headless",
+            "-i",
+            "NONE",
+            "-u",
+            ".cache/rsplug/init.lua",
+            "-c",
+            "luafile verify.lua",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn selected_update_preserves_the_live_pack_even_if_the_other_spec_disappears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let first = repo(home, "first", "old");
+    let second = repo(home, "second", "unchanged");
+    let config = home.join("plugins.toml");
+    let spec = format!("[[plugins]]\nrepo={first:?}\nstart=true\n");
+    fs::write(&config, format!("{spec}[[plugins]]\nrepo={second:?}\nname='renamed'\nstart=true\n[[plugins]]\nrepo='file:///rsplug-does-not-exist'\n")).unwrap();
+    run(home, &["-i", "-p", "first", "-p", "renamed"], true);
+    let before = locked(home);
+    assert_eq!(before.as_object().unwrap().len(), 2);
+    fs::rename(home.join("second"), home.join("offline")).unwrap();
+    repo(home, "first", "new");
+    fs::write(&config, spec).unwrap();
+    run(home, &["-u", "-p", &first], true);
+    let after = locked(home);
+    assert_ne!(before[&first[7..]], after[&first[7..]]);
+    assert_eq!(before[&second[7..]], after[&second[7..]]);
+    nvim(
+        home,
+        "assert(vim.g.first == 'new' and vim.g.second == 'unchanged')",
+    );
+    run(home, &["-i", "--locked", "-p", "first"], true);
+    assert_eq!(locked(home), after);
+    run(home, &["-u", "-p", "unknown"], false);
+    run(home, &["-p", "first"], false);
+    run(home, &["--locked", "-u", "-p", "first"], false);
+    assert_eq!(locked(home), after);
+}
+
+#[test]
+fn overrides_bypass_acquisition_but_use_the_real_lazy_loader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dep = repo(home, "dep", "dependency");
+    let remote = repo(home, "upstream", "remote");
+    let local = home.join("checkout");
+    fs::create_dir_all(local.join("plugin")).unwrap();
+    let source = local.join("plugin/dev.lua");
+    fs::write(&source, "vim.g.loaded_dev = 'one'\nvim.api.nvim_create_user_command('DevTest', function() vim.g.called = true end, {})").unwrap();
+    fs::write(home.join("dev.toml"), "[local]\nexample='checkout'\n").unwrap();
+    fs::write(
+        home.join("plugins.toml"),
+        format!(
+            r#"
+[[plugins]]
+repo={dep:?}
+[[plugins]]
+name='example'
+repo={remote:?}
+depends='dep'
+on_cmd='DevTest'
+on_event='User TestDev'
+on_ft='testdev'
+lua_before="vim.g.hook = 'before'"
+lua_after="vim.g.hook = vim.g.hook .. '-after'"
+"#
+        ),
+    )
+    .unwrap();
+    fs::rename(home.join("upstream"), home.join("offline")).unwrap();
+    let overlay = ["-i", "-p", "example", "--overrides", "dev.toml"];
+    let out = run(home, &overlay, true);
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("INFO") && log.contains("example") && log.contains("dev.toml"),
+        "{log}"
+    );
+    let lock = locked(home);
+    assert_eq!(lock.as_object().unwrap().len(), 1);
+    assert!(lock.get(&dep[7..]).is_some());
+    nvim(
+        home,
+        "assert(not vim.g.loaded_dev); vim.cmd('DevTest'); assert(vim.g.called and vim.g.loaded_dev == 'one' and vim.g.hook == 'before-after' and vim.g.dep == 'dependency')",
+    );
+    fs::write(&source, "vim.g.loaded_dev = 'two'").unwrap();
+    nvim(
+        home,
+        "vim.cmd('doautocmd User TestDev'); assert(vim.g.loaded_dev == 'one')",
+    );
+    run(
+        home,
+        &["-u", "-p", "example", "--overrides", "dev.toml"],
+        true,
+    );
+    nvim(
+        home,
+        "vim.cmd('setfiletype testdev'); assert(vim.g.loaded_dev == 'two')",
+    );
+    assert_eq!(lock, locked(home));
+    assert!(!local.join(".rsplug-manifest-v1.json").exists());
+    fs::rename(home.join("offline"), home.join("upstream")).unwrap();
+    run(home, &["-i", "-p", "example"], true);
+    assert_eq!(locked(home).as_object().unwrap().len(), 2);
+    nvim(
+        home,
+        "vim.cmd('doautocmd User TestDev'); assert(not vim.g.loaded_dev and vim.g.upstream == 'remote')",
+    );
+}

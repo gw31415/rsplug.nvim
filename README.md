@@ -106,6 +106,55 @@ rsplug --install
 Patterns can be separated by `:`. Multiple files are read in deterministic path
 order.
 
+### Install or update only selected plugins
+
+```bash
+rsplug --install -p telescope.nvim ~/.config/nvim/rsplug.toml
+rsplug --update -p nvim-telescope/telescope.nvim -p plenary.nvim ~/.config/nvim/rsplug.toml
+```
+
+Repeat `-p` (`--plugin`) for each name or repository. Use a plugin's `name`
+when set, otherwise its repository basename. A repository selector matches its
+canonical identity, not a particular revision. Unknown or ambiguous selectors
+fail before fetching.
+
+A partial run starts from the **active generation**. Unselected plugins keep
+their published configuration and snapshot, even if removed from the TOML;
+uninstalled, unrelated entries stay absent. Run without `-p` to synchronize
+the whole configuration. Dependencies already present stay at their current
+revisions unless explicitly selected. `--install` includes missing transitive
+dependencies. `--update` alone reports missing dependencies or targets;
+add `--install` to also acquire them. With `--locked --install`, selected remote
+plugins and new remote dependencies require lock entries and the lockfile is
+not written. `--update` still conflicts with `--locked`.
+
+### Try a local checkout
+
+Keep the shared plugin definitions unchanged. In a separate file, for example
+`dev.toml`, map names or repository selectors to absolute paths or paths
+relative to that file:
+
+```toml
+[local]
+"telescope.nvim" = "../src/telescope.nvim"
+```
+
+```bash
+rsplug --install --overrides dev.toml ~/.config/nvim/rsplug.toml
+# After editing the checkout:
+rsplug --install -p telescope.nvim --overrides dev.toml ~/.config/nvim/rsplug.toml
+# Return to the remote:
+rsplug --install -p telescope.nvim ~/.config/nvim/rsplug.toml
+```
+
+The CLI reports the overlay and each applied override at INFO level. Only
+the selected checkout is snapshotted: later edits appear on regeneration,
+not in earlier generations. Normal lazy triggers, startup and load hooks
+still apply. Prepare any build output yourself: rsplug skips acquisition,
+build and update hooks for local sources, excludes Git metadata and leaves
+the remote lock entry untouched. `--locked` does not pin local files.
+`--watch` observes the overlay file, not the checkout tree.
+
 ## Repository and lock files
 
 `repo` accepts GitHub shorthand or any URL containing `://`:
@@ -308,6 +357,8 @@ rsplug --man
 
 -i, --install              Install repositories not present in the cache
 -u, --update               Fetch and update repositories
+-p, --plugin <NAME>        Select a plugin by name or repository (repeatable)
+    --overrides <FILE>     Overlay local development checkouts
     --locked               Use exact revisions from the lockfile
     --lockfile <LOCKFILE>  Override the lockfile path
     --watch                Rebuild whenever the config files change

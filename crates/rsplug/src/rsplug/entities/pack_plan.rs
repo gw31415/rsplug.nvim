@@ -1120,7 +1120,8 @@ async fn cleanup_stale_staging(gen_root: &Path) {
 
 /// 並行 rsplug 実行による publish 競合を直列化するための排他ロック（Unix）。
 /// `.lock` に対する flock(LOCK_EX)。返した File が drop すると解放される。
-struct InstallLock {
+pub(crate) struct InstallLock {
+    root: PathBuf,
     _file: std::fs::File,
     acquired_at: std::time::Instant,
 }
@@ -1137,7 +1138,7 @@ impl Drop for InstallLock {
     }
 }
 
-async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
+pub(crate) async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
     let lock_path = gen_root.join(".lock");
     let started_at = std::time::Instant::now();
     tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
@@ -1158,6 +1159,7 @@ async fn acquire_install_lock(gen_root: &Path) -> io::Result<InstallLock> {
             started_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
         );
         InstallLock {
+            root: gen_root.to_path_buf(),
             _file: file,
             acquired_at: std::time::Instant::now(),
         }
@@ -1963,7 +1965,18 @@ impl PackPlan {
     /// PackPlan を指定されたパスにインストールする。パスは Vim の 'packpath' に基づく。
     /// NOTE: インストール後のディレクトリ構成は以下のようになる。
     /// {packpath}/opt/{id}/
-    pub async fn install(mut self, packpath: &Path) -> io::Result<GenerationPublished> {
+    #[cfg(test)]
+    pub async fn install(self, packpath: &Path) -> io::Result<GenerationPublished> {
+        tokio::fs::create_dir_all(packpath).await?;
+        let lock = acquire_install_lock(packpath).await?;
+        self.install_locked(&lock).await
+    }
+
+    pub(crate) async fn install_locked(
+        mut self,
+        lock: &InstallLock,
+    ) -> io::Result<GenerationPublished> {
+        let packpath = lock.root.as_path();
         // R1: control マージが self.ctl を消費する前に、on_ft の (ft,id) を取り出す。
         // 公開後に gen_root/opt/<id>/ を走査して ftplugin インデックスを構築する。
         let ft_pairs = self.ctl.ft_index_pairs();
@@ -1988,8 +2001,6 @@ impl PackPlan {
         let gen_root = tokio::fs::canonicalize(packpath).await?;
         #[cfg(windows)]
         let gen_root = std::path::absolute(packpath)?;
-        // Staging is private to this run. The global publication lock is acquired
-        // only after all copies and helptags have completed below.
         let Self {
             inputs,
             installing: _,
@@ -2158,9 +2169,6 @@ impl PackPlan {
             }
         };
 
-        // Commit window: re-read the winner after private work completed. A
-        // concurrent identical run may already have published everything.
-        let _install_lock = acquire_install_lock(&gen_root).await?;
         let plan = GenerationPlan::new(
             generation_entries,
             &control_ids,

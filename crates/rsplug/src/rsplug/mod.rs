@@ -6,6 +6,7 @@ pub use entities::config_walker;
 pub use entities::error;
 pub use entities::pack_plan;
 pub use entities::plugin;
+pub(crate) use entities::selection;
 
 pub use entities::config::Config;
 pub use entities::error::Error;
