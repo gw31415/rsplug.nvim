@@ -1,4 +1,4 @@
-# Unreleased
+# v0.6.0
 
 - **Breaking cache layout:** rebuild into a fresh cache with your TOML and
   existing lockfile. Preserve the lockfile separately if it lives in the cache.
