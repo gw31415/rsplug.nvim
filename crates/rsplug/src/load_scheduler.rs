@@ -1,0 +1,1143 @@
+use crate::{
+    log::{Message, msg},
+    rsplug,
+    scheduler::{LoadCtx, LoadRev, run_load_early, run_load_late},
+    sync::{
+        CatalogDone, CatalogJob, EarlyDone, EarlyKey, StagedEarly, StagedState,
+        should_resolve_graphql,
+    },
+    toml_error::Error,
+};
+use std::{
+    collections::{BinaryHeap, HashMap, HashSet},
+    sync::Arc,
+};
+
+/// EARLY 相の進行状態。EARLY 完了結果（`EarlyOutcome`）を保持する。
+#[allow(clippy::large_enum_variant)]
+enum EarlySlot {
+    InFlight,
+    Done(rsplug::EarlyOutcome),
+}
+
+/// 1 プラグインの LATE 相成功ペイロード（`run_load_late` の成功値）。
+struct LoadPayload {
+    loaded: Option<(rsplug::LoadedPlugin, Option<(String, String)>)>,
+    canon_to_remove: Option<String>,
+}
+
+/// 集約用の LATE 相結果（`run_load_late` の戻り値そのもの）。`finished` に蓄積する。
+type LoadOutcome = Result<
+    (
+        Option<(rsplug::LoadedPlugin, Option<(String, String)>)>,
+        Option<String>,
+    ),
+    Error,
+>;
+
+/// 1 プラグインの LATE 相完了結果。BFS の依存完了追跡用にノード index を添える。
+/// エラーでも index は分かるので、依存元の `pending_deps` を進められる。
+struct LoadDone {
+    idx: usize,
+    outcome: Result<LoadPayload, Error>,
+}
+
+/// GraphQL chunk 解決タスクの結果（oid_map と chunk の canonical リスト）。
+type GraphqlChunkResult = (
+    Result<HashMap<(String, String), Option<String>>, rsplug::util::github::ApiError>,
+    Vec<String>,
+);
+
+/// 2相 load スケジューリング用の各プラグインノード状態。
+///
+/// 各プラグインは EARLY 相（rev 解決 → fetch/materialize、依存不要）と LATE 相
+/// （BUILD + assemble、全DAG確定後）に分かれ、それぞれ独立したゲートを通過する:
+/// (1) EARLY ゲート: `rev` 確定 + `early` 未開始。rev 解決直後に fetch/materialize を開始
+///     （FACT 1: 依存情報不要）。
+/// (2) LATE ゲート: `finalized`(resolve 完了) + `early` Done + `pending_deps == 0`
+///     （依存先の LATE 完了）。order/lazy_type が resolve で確定後にしか load_late は呼ばれない
+///     （FACT 2: plugin_id 安定性）。build-runtimepath race も依存 LATE 完了待ちで排除。
+struct NodeState {
+    /// EARLY 前・EARLY 完了後に保持。EARLY/LATE タスクが take する。
+    plugin: Option<rsplug::Plugin>,
+    /// EARLY ゲート用の rev。`None` = GraphQL chunk 解決待ち。
+    rev: Option<LoadRev>,
+    /// EARLY 相の進行状態。`None` = 未開始、`InFlight` = 進行中、`Done` = 完了。
+    early: Option<EarlySlot>,
+    /// resolve() 完了（ParsePhaseDone で order/lazy_type/dependency_cachedirs 確定）。
+    finalized: bool,
+    /// 未完了の依存先 LATE 数。依存先 LATE 完了ごとに減る。
+    pending_deps: usize,
+    /// このプラグインの LATE 完了を待つ（依存している）ノード index。
+    dependents: Vec<usize>,
+}
+
+/// ノードが EARLY fan-out 可能（rev 確定 + EARLY 未開始 + plugin 有り）なら load_early タスクを spawn。
+fn try_schedule_early(
+    nodes: &mut [NodeState],
+    early_tasks: &mut tokio::task::JoinSet<EarlyDone>,
+    ctx: &LoadCtx,
+    idx: usize,
+) {
+    let Some(state) = nodes.get_mut(idx) else {
+        return;
+    };
+    if state.rev.is_none() || state.early.is_some() || state.plugin.is_none() {
+        return;
+    }
+    let plugin = state.plugin.take().expect("checked above");
+    let rev = state.rev.take().expect("rev is Some (checked above)");
+    state.early = Some(EarlySlot::InFlight);
+    let ctx2 = ctx.clone();
+    early_tasks.spawn(async move {
+        let outcome = run_load_early(&plugin, &ctx2, rev).await;
+        EarlyDone {
+            key: EarlyKey::Node(idx),
+            plugin,
+            outcome,
+        }
+    });
+}
+
+/// staging エントリが EARLY fan-out 可能（rev 確定 + `Pending` + plugin 有り）なら
+/// load_early タスクを spawn。EARLY 完了は `EarlyKey::Staged(id)` で識別し、
+/// promotion 済みか否かで `nodes` か `staging` へ routing する。
+fn try_schedule_staged_early(
+    staging: &mut HashMap<String, StagedEarly>,
+    early_tasks: &mut tokio::task::JoinSet<EarlyDone>,
+    ctx: &LoadCtx,
+    id: &str,
+) {
+    let Some(staged) = staging.get_mut(id) else {
+        return;
+    };
+    if staged.rev.is_none()
+        || !matches!(staged.state, StagedState::Pending)
+        || staged.plugin.is_none()
+    {
+        return;
+    }
+    let plugin = staged.plugin.take().expect("checked above");
+    let rev = staged.rev.take().expect("rev is Some (checked above)");
+    staged.state = StagedState::InFlight;
+    let id_owned = id.to_string();
+    let ctx2 = ctx.clone();
+    early_tasks.spawn(async move {
+        let outcome = run_load_early(&plugin, &ctx2, rev).await;
+        EarlyDone {
+            key: EarlyKey::Staged(id_owned),
+            plugin,
+            outcome,
+        }
+    });
+}
+
+/// graphql_batch を chunk（25）に分けて chunk task を spawn する。
+/// `all=false` は rolling flush（25 到達分のみ）、`all=true` は残り全て（ParsePhaseDone 用）。
+fn flush_graphql_chunks(
+    batch: &mut Vec<rsplug::util::github::GithubRev>,
+    chunk_tasks: &mut tokio::task::JoinSet<GraphqlChunkResult>,
+    network: &adaptive_semaphore::NetworkLimits,
+    breaker: &Arc<rsplug::util::github::CircuitBreaker>,
+    http_client: &reqwest::Client,
+    token_str: &str,
+    all: bool,
+) {
+    const FIELD_BUDGET: usize = 50;
+    const MAX_IN_FLIGHT: usize = 4;
+    while chunk_tasks.len() < MAX_IN_FLIGHT
+        && (batch
+            .iter()
+            .map(|g| if g.rev.is_some() { 2 } else { 1 })
+            .sum::<usize>()
+            >= FIELD_BUDGET
+            || (all && !batch.is_empty()))
+    {
+        let mut cost = 0;
+        let mut take = 0;
+        for item in batch.iter() {
+            let item_cost = if item.rev.is_some() { 2 } else { 1 };
+            if take > 0 && cost + item_cost > FIELD_BUDGET {
+                break;
+            }
+            cost += item_cost;
+            take += 1;
+        }
+        let take = take.max(1).min(batch.len());
+        let chunk: Vec<_> = batch.drain(..take).collect();
+        let chunk_canonicals: Vec<String> = chunk
+            .iter()
+            .map(|g| format!("github.com/{}/{}", g.owner, g.repo))
+            .collect();
+        let client = http_client.clone();
+        let token_owned = token_str.to_string();
+        let network = network.clone();
+        let breaker = Arc::clone(breaker);
+        chunk_tasks.spawn(async move {
+            rsplug::perf::incr(rsplug::perf::PerfOp::GraphqlRequest);
+            let mut attempt = 0;
+            let result = loop {
+                let result = network
+                    .run(
+                        "api.github.com",
+                        rsplug::util::github::resolve_graphql_chunk(
+                            client.clone(),
+                            token_owned.clone(),
+                            chunk.clone(),
+                        ),
+                    )
+                    .await;
+                match result {
+                    Err(err) => match rsplug::util::github::api_error_policy(&err, attempt, 2) {
+                        rsplug::util::github::ApiFallbackPolicy::Retry => {
+                            tokio::time::sleep(rsplug::util::github::transient_backoff(attempt))
+                                .await;
+                            attempt += 1;
+                        }
+                        rsplug::util::github::ApiFallbackPolicy::RateLimited => {
+                            breaker.trip();
+                            break Err(err);
+                        }
+                        rsplug::util::github::ApiFallbackPolicy::GiveUp => break Err(err),
+                    },
+                    Ok(value) => break Ok(value),
+                }
+            };
+            // A terminal GraphQL failure is a shared API decision: bounded Git
+            // fallback handles all affected repositories instead of each one
+            // reopening REST independently. Rate limits take this path too.
+            if result.is_err() {
+                breaker.trip();
+            }
+            (result, chunk_canonicals)
+        });
+    }
+}
+
+/// ノードが LATE fan-out 可能（finalized + EARLY 完了 + 依存 LATE 完了）なら load_late タスクを spawn。
+fn try_schedule_late(
+    nodes: &mut [NodeState],
+    load_tasks: &mut tokio::task::JoinSet<LoadDone>,
+    ctx: &LoadCtx,
+    idx: usize,
+) {
+    let Some(state) = nodes.get_mut(idx) else {
+        return;
+    };
+    // FACT 2 の核心: finalized（resolve 確定）でなければ LATE しない。
+    if !state.finalized || state.pending_deps != 0 || state.plugin.is_none() {
+        return;
+    }
+    let Some(EarlySlot::Done(early)) = state.early.take() else {
+        return;
+    };
+    let plugin = state.plugin.take().expect("checked above");
+    let ctx2 = ctx.clone();
+    load_tasks.spawn(async move {
+        let outcome = run_load_late(plugin, early, &ctx2)
+            .await
+            .map(|(loaded, canon_to_remove)| LoadPayload {
+                loaded,
+                canon_to_remove,
+            });
+        LoadDone { idx, outcome }
+    });
+}
+
+/// ノードを EARLY で終了させ、依存元の LATE ゲートを進める。
+///
+/// `Skipped` と EARLY エラーはどちらもこのノードに LATE が無い終端状態である。resolved
+/// Plugin や EARLY slot を残すと、タスクが全て終わった後に scheduler が未処理ノードとして
+/// 誤認する。promotion 前に EARLY が完了した場合にも同じ処理を使う。
+fn finish_node_early(
+    nodes: &mut [NodeState],
+    load_tasks: &mut tokio::task::JoinSet<LoadDone>,
+    ctx: &LoadCtx,
+    finished: &mut Vec<(usize, LoadOutcome)>,
+    idx: usize,
+    outcome: LoadOutcome,
+) {
+    finished.push((idx, outcome));
+    nodes[idx].plugin = None;
+    nodes[idx].early = None;
+    let dependents = std::mem::take(&mut nodes[idx].dependents);
+    for dep_idx in dependents {
+        if nodes[dep_idx].pending_deps > 0 {
+            nodes[dep_idx].pending_deps -= 1;
+        }
+        try_schedule_late(nodes, load_tasks, ctx, dep_idx);
+    }
+}
+
+/// per-TOML パース結果をスケジューラへ流すイベント。
+pub(super) enum SchedEvent {
+    /// TOML 1 ファイルのパース完了。`index` は `config_paths.sort()` 後の位置。
+    Parsed {
+        index: usize,
+        config: rsplug::Config,
+    },
+    /// パースフェーズ全体の完了（全TOML揃い = `total`/order 確定）。
+    ParsePhaseDone { total: usize },
+    /// パース中のエラー（ConfigRead/Parse）。即時終了する。
+    ParseError(Error),
+}
+
+/// load fan-out を統括するスケジューラ（2相 EARLY/LATE + BFS 依存スケジューリング）。
+///
+/// EARLY 相（fetch/materialize）は rev 解決直後に開始し、LATE 相（BUILD/assemble）は
+/// resolve() 完了（`finalized`）+ 依存 LATE 完了後に実行する。これにより:
+/// - FACT 1: fetch/materialize は依存情報不要なので EARLY で並列実行。
+/// - FACT 2: order/lazy_type は resolve() で確定後にしか load_late に渡らない（plugin_id 安定性）。
+/// - build-runtimepath race: LATE(build) は依存先の LATE 完了を待つ（`pending_deps`）。
+///
+/// 本段階では GraphQL 衝突解決・conflict 検出は ParsePhaseDone に留める（per-TOML ストリーミングは
+/// 次段階）。最終出力（pack/lock）は LoadedPlugin の Ord と merge() の決定的ソートが
+/// fan-out 順序に依存しないため byte-identical。
+struct LoadScheduler {
+    parse_rx: tokio::sync::mpsc::UnboundedReceiver<SchedEvent>,
+    ctx: LoadCtx,
+    token: Option<Arc<str>>,
+    do_graphql: bool,
+}
+
+pub(super) async fn run_load_scheduler(
+    parse_rx: tokio::sync::mpsc::UnboundedReceiver<SchedEvent>,
+    ctx: LoadCtx,
+    token: Option<Arc<str>>,
+    do_graphql: bool,
+) -> Result<
+    (
+        BinaryHeap<rsplug::LoadedPlugin>,
+        Vec<(String, String)>,
+        Vec<String>,
+        Vec<u8>,
+    ),
+    Error,
+> {
+    LoadScheduler {
+        parse_rx,
+        ctx,
+        token,
+        do_graphql,
+    }
+    .run()
+    .await
+}
+
+impl LoadScheduler {
+    /// Catalog phase: inspect the run-scoped repository catalog under a small
+    /// local-I/O budget before deciding whether GraphQL resolution is needed.
+    async fn catalog(job: CatalogJob) -> CatalogDone {
+        let CatalogJob {
+            io,
+            catalogs,
+            repo_root,
+            id,
+            canonical,
+            owner,
+            repo,
+            rev,
+            install,
+            update,
+        } = job;
+        let _permit = io.acquire_owned().await.expect("catalog semaphore");
+        let installed = catalogs.is_installed(repo_root, canonical.clone()).await;
+        CatalogDone {
+            id,
+            canonical,
+            owner,
+            repo,
+            rev,
+            installed,
+            install,
+            update,
+        }
+    }
+
+    /// EARLY phase boundary: resolution has supplied a revision, so repository
+    /// acquisition/materialization can fan out independently of the DAG.
+    fn early(
+        nodes: &mut [NodeState],
+        early_tasks: &mut tokio::task::JoinSet<EarlyDone>,
+        ctx: &LoadCtx,
+        idx: usize,
+    ) {
+        try_schedule_early(nodes, early_tasks, ctx, idx);
+    }
+
+    /// EARLY phase boundary for entries that are still awaiting promotion.
+    fn early_staged(
+        staging: &mut HashMap<String, StagedEarly>,
+        early_tasks: &mut tokio::task::JoinSet<EarlyDone>,
+        ctx: &LoadCtx,
+        id: &str,
+    ) {
+        try_schedule_staged_early(staging, early_tasks, ctx, id);
+    }
+
+    /// LATE phase boundary: build/assembly is released only after dependency
+    /// completion and resolved plugin metadata are available.
+    fn late(
+        nodes: &mut [NodeState],
+        load_tasks: &mut tokio::task::JoinSet<LoadDone>,
+        ctx: &LoadCtx,
+        idx: usize,
+    ) {
+        try_schedule_late(nodes, load_tasks, ctx, idx);
+    }
+
+    /// GraphQL phase boundary. The implementation owns chunk sizing and the
+    /// bounded in-flight window; callers only request a rolling or final flush.
+    fn graphql(
+        batch: &mut Vec<rsplug::util::github::GithubRev>,
+        chunk_tasks: &mut tokio::task::JoinSet<GraphqlChunkResult>,
+        network: &adaptive_semaphore::NetworkLimits,
+        breaker: &Arc<rsplug::util::github::CircuitBreaker>,
+        http_client: &reqwest::Client,
+        token: &str,
+        all: bool,
+    ) {
+        flush_graphql_chunks(
+            batch,
+            chunk_tasks,
+            network,
+            breaker,
+            http_client,
+            token,
+            all,
+        );
+    }
+
+    async fn run(
+        self,
+    ) -> Result<
+        (
+            BinaryHeap<rsplug::LoadedPlugin>,
+            Vec<(String, String)>,
+            Vec<String>,
+            Vec<u8>,
+        ),
+        Error,
+    > {
+        let Self {
+            mut parse_rx,
+            ctx,
+            token,
+            do_graphql,
+        } = self;
+        use tokio::task::JoinSet;
+
+        let token_str = token.as_deref().unwrap_or("").to_string();
+        let mut configs: HashMap<usize, rsplug::Config> = HashMap::new();
+        let mut parse_done = false;
+        let mut inputs = None;
+        let mut early_tasks: JoinSet<EarlyDone> = JoinSet::new();
+        let mut load_tasks: JoinSet<LoadDone> = JoinSet::new();
+        let mut chunk_tasks: JoinSet<GraphqlChunkResult> = JoinSet::new();
+        let mut catalog_tasks: JoinSet<CatalogDone> = JoinSet::new();
+        // Catalog resolution is local filesystem I/O. Bound it without blocking
+        // the scheduler's parse and GraphQL event loop.
+        let catalog_io = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut finished: Vec<(usize, LoadOutcome)> = Vec::new();
+        // ノード index → 依存先ノード index（#84: Lua モジュールのトリガーを依存先へ伝える）。
+        let mut node_depends: Vec<Vec<usize>> = Vec::new();
+        let mut nodes: Vec<NodeState> = Vec::new();
+        // pre-ParsePhaseDone の staging（id-keyed）と conflict 検出表。両方 loop scope。
+        let mut staging: HashMap<String, StagedEarly> = HashMap::new();
+        let mut seen_rev: HashMap<String, Option<Arc<str>>> = HashMap::new();
+        // canonical → EARLY キー群（GraphQL chunk 完了で routing）。pre/post promotion 両対応。
+        let mut canonical_to_keys: HashMap<String, Vec<EarlyKey>> = HashMap::new();
+        // rolling GraphQL batch（25 到達ごとに flush、残りは ParsePhaseDone で）。
+        let mut graphql_batch: Vec<rsplug::util::github::GithubRev> = Vec::new();
+        let mut graphql_seen: HashSet<(String, Option<String>)> = HashSet::new();
+        // promotion（ParsePhaseDone）で id → node index を記録。in-flight EARLY の再 routing 用。
+        let mut staged_id_to_node_idx: HashMap<String, usize> = HashMap::new();
+        let mut graphql_total = 0usize;
+        let mut graphql_resolved = 0usize;
+        let mut graphql_progress_sent = false;
+
+        loop {
+            tokio::select! {
+                ev = parse_rx.recv(), if !parse_done => match ev {
+                    Some(SchedEvent::Parsed { index, config }) => {
+                        // config.plugins を到着順で staging に積み、EARLY を即時 kick する。
+                        // config 自体は merge 用に保持（Plugin::new(merged) のため）。
+                        for pc in &config.plugins {
+                            let id = pc.compute_internal_id();
+                            // conflict 検出（同一 canonical・異 rev）→ 即エラー。
+                            if let Some(repo) = pc.cache.repo.as_ref() {
+                                let canonical = repo.canonical();
+                                let rev = repo.rev();
+                                match seen_rev.get(&canonical) {
+                                    Some(existing) if *existing != rev => {
+                                        return Err(Error::ConflictingRevisions {
+                                            canonical,
+                                            rev_a: existing.clone(),
+                                            rev_b: rev,
+                                        });
+                                    }
+                                    None => {
+                                        seen_rev.insert(canonical, rev);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let dummy = rsplug::Plugin::from_config(pc.clone());
+                            // rev 決定（conflict は存在し得ない）。決定木は旧 ParsePhaseDone と同一。
+                            let rev = match pc.cache.repo.as_ref() {
+                                None => Some(LoadRev::Auto),
+                                Some(repo) => {
+                                    let canonical = repo.canonical();
+                                    let repo_rev = repo.rev();
+                                    if ctx.mode.locked() || !do_graphql {
+                                        Some(LoadRev::Auto)
+                                    } else if repo_rev
+                                        .as_deref()
+                                        .is_some_and(rsplug::util::github::is_full_hex_hash)
+                                    {
+                                        Some(LoadRev::Resolved(repo_rev))
+                                    } else if repo.is_github_https()
+                                        && !repo_rev.as_deref().is_some_and(|r| r.contains('*'))
+                                        && let Some((owner, rname)) =
+                                            rsplug::util::github::parse_github_url(&repo.url())
+                                    {
+                                        if ctx.mode.update() || ctx.mode.install() {
+                                            catalog_tasks.spawn(Self::catalog(CatalogJob {
+                                                io: Arc::clone(&catalog_io),
+                                                catalogs: Arc::clone(&ctx.catalogs),
+                                                repo_root: ctx.cache_dir.join(repo.default_cachedir()),
+                                                id: id.clone(),
+                                                canonical: canonical.clone(),
+                                                owner: owner.to_string(),
+                                                repo: rname.to_string(),
+                                                rev: repo_rev.clone(),
+                                                install: ctx.mode.install(),
+                                                update: ctx.mode.update(),
+                                            }));
+                                            None
+                                        } else {
+                                            let request_key = (
+                                                canonical.clone(),
+                                                repo_rev.as_deref().map(ToString::to_string),
+                                            );
+                                            if graphql_seen.insert(request_key) {
+                                                graphql_batch.push(rsplug::util::github::GithubRev {
+                                                    owner,
+                                                    repo: rname,
+                                                    rev: repo_rev.as_deref().map(ToString::to_string),
+                                                });
+                                            }
+                                            graphql_total += 1;
+                                            canonical_to_keys
+                                                .entry(canonical)
+                                                .or_default()
+                                                .push(EarlyKey::Staged(id.clone()));
+                                            Self::graphql(
+                                                &mut graphql_batch,
+                                                &mut chunk_tasks,
+                                                &ctx.network,
+                                                &ctx.breaker,
+                                                &ctx.http_client,
+                                                &token_str,
+                                                false,
+                                            );
+                                            None
+                                        }
+                                    } else {
+                                        Some(LoadRev::Resolved(None))
+                                    }
+                                }
+                            };
+                            let should_schedule = rev.is_some();
+                            staging.insert(
+                                id.clone(),
+                                StagedEarly {
+                                    plugin: Some(dummy),
+                                    state: StagedState::Pending,
+                                    rev,
+                                },
+                            );
+                            if should_schedule {
+                                Self::early_staged(&mut staging, &mut early_tasks, &ctx, &id);
+                            }
+                        }
+                        configs.insert(index, config);
+                    }
+                    Some(SchedEvent::ParsePhaseDone { total: t }) => {
+                        parse_done = true;
+                        let merged: rsplug::Config = (0..t)
+                            .map(|i| configs.remove(&i).expect("parsed config"))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .sum();
+                        inputs = Some(merged.clone());
+                        let plugins: Vec<rsplug::Plugin> = rsplug::Plugin::new(merged)?.collect();
+                        msg(Message::LoadBegin {
+                            total: plugins.len(),
+                        });
+
+                        // BFS ノード表を構築。finalized=true（resolve 完了済み = order/lazy_type 確定）。
+                        nodes = (0..plugins.len())
+                            .map(|_| NodeState {
+                                plugin: None,
+                                rev: None,
+                                early: None,
+                                finalized: true,
+                                pending_deps: 0,
+                                dependents: Vec::new(),
+                            })
+                            .collect();
+                        let mut id_to_index: HashMap<String, usize> = HashMap::new();
+                        for (idx, p) in plugins.iter().enumerate() {
+                            id_to_index.insert(p.id.clone(), idx);
+                        }
+                        for (idx, p) in plugins.iter().enumerate() {
+                            let mut dep_indices: Vec<usize> = p
+                                .depends
+                                .iter()
+                                .filter_map(|d| id_to_index.get(d).copied())
+                                .filter(|&di| di != idx)
+                                .collect();
+                            dep_indices.sort_unstable();
+                            dep_indices.dedup();
+                            nodes[idx].pending_deps = dep_indices.len();
+                            for di in &dep_indices {
+                                nodes[*di].dependents.push(idx);
+                            }
+                            node_depends.push(dep_indices);
+                        }
+
+                        // promotion: staging（dummy Plugin + EARLY 状態）を resolved Plugin の
+                        // ノードへ持ち込む。EARLY が Done なら nodes[idx].early へ、InFlight なら
+                        // staged_id_to_node_idx に記録（EARLY-done で routing）、Pending（rev 待ち）
+                        // は rev=None のまま（GraphQL chunk 完了で try_schedule_early）。
+                        for (idx, p) in plugins.into_iter().enumerate() {
+                            let id = p.id.clone();
+                            nodes[idx].plugin = Some(p);
+                            if let Some(mut staged) = staging.remove(&id) {
+                                staged_id_to_node_idx.insert(id, idx);
+                                nodes[idx].rev = staged.rev.take();
+                                match staged.state {
+                                    StagedState::Done(Ok((early, repo_canon))) => match early {
+                                        rsplug::EarlyOutcome::Skipped => {
+                                            finish_node_early(
+                                                &mut nodes,
+                                                &mut load_tasks,
+                                                &ctx,
+                                                &mut finished,
+                                                idx,
+                                                Ok((None, repo_canon)),
+                                            );
+                                        }
+                                        early => {
+                                            nodes[idx].early = Some(EarlySlot::Done(early));
+                                        }
+                                    },
+                                    StagedState::Done(Err(e)) => {
+                                        finish_node_early(
+                                            &mut nodes,
+                                            &mut load_tasks,
+                                            &ctx,
+                                            &mut finished,
+                                            idx,
+                                            Err(e),
+                                        );
+                                    }
+                                    StagedState::InFlight => {
+                                        // EARLY-done で nodes[idx] へ routing（staged_id_to_node_idx 経由）。
+                                    }
+                                    StagedState::Pending => {
+                                        // rev 待ち（GraphQL pending）。try_schedule_early で処理（rev 設定後）。
+                                    }
+                                }
+                                // staged.plugin（dummy）が残れば破棄（LATE は resolved Plugin を使う）。
+                            }
+                        }
+
+                        // 残り GraphQL batch を flush（25 未満の端数）。
+                        Self::graphql(
+                            &mut graphql_batch,
+                            &mut chunk_tasks,
+                            &ctx.network,
+                            &ctx.breaker,
+                            &ctx.http_client,
+                            &token_str,
+                            true,
+                        );
+                        if graphql_total > 0 && !graphql_progress_sent {
+                            msg(Message::GraphQLResolveProgress {
+                                resolved: graphql_resolved,
+                                total: graphql_total,
+                            });
+                            graphql_progress_sent = true;
+                        }
+
+                        // rev 確定済みノードを EARLY fan-out し、LATE gate を評価。
+                        for idx in 0..nodes.len() {
+                            Self::early(&mut nodes, &mut early_tasks, &ctx, idx);
+                            Self::late(&mut nodes, &mut load_tasks, &ctx, idx);
+                        }
+                    }
+                    Some(SchedEvent::ParseError(e)) => return Err(e),
+                    None => {
+                        // parse 生産者が ParsePhaseDone を送る前にチャネルを閉じた（異常）。
+                        if !parse_done {
+                            return Err(Error::Io(std::io::Error::other(
+                                "parse producer closed before ParsePhaseDone",
+                            )));
+                        }
+                    }
+                },
+                Some(jr) = early_tasks.join_next(), if !early_tasks.is_empty() => {
+                    let EarlyDone {
+                        key,
+                        plugin,
+                        outcome,
+                    } = jr.map_err(|e| {
+                        Error::Io(std::io::Error::other(format!("early load task panicked: {e}")))
+                    })?;
+                    match key {
+                        EarlyKey::Node(idx) => {
+                            // 既存ロジック。plugin（resolved）を nodes[idx] に戻す。
+                            match outcome {
+                                // EARLY エラー: finished へ。依存の pending_deps を進める。
+                                Err(e) => {
+                                    finish_node_early(
+                                        &mut nodes,
+                                        &mut load_tasks,
+                                        &ctx,
+                                        &mut finished,
+                                        idx,
+                                        Err(e),
+                                    );
+                                }
+                                // Skipped（未インストール等）: finished へ Ok(None) + canon_to_remove。
+                                Ok((rsplug::EarlyOutcome::Skipped, repo_canon)) => {
+                                    finish_node_early(
+                                        &mut nodes,
+                                        &mut load_tasks,
+                                        &ctx,
+                                        &mut finished,
+                                        idx,
+                                        Ok((None, repo_canon)),
+                                    );
+                                }
+                                // ScriptOnly / Materialized: LATE 相へ。plugin と early を nodes へ戻す。
+                                Ok((early, _repo_canon)) => {
+                                    nodes[idx].plugin = Some(plugin);
+                                    nodes[idx].early = Some(EarlySlot::Done(early));
+                                    Self::late(&mut nodes, &mut load_tasks, &ctx, idx);
+                                }
+                            }
+                        }
+                        EarlyKey::Staged(id) => {
+                            // promotion 済み（in-flight だった）なら nodes[idx] へ routing。
+                            // まだ promotion 前なら staging に Done を格納（promotion で nodes へ）。
+                            if let Some(&idx) = staged_id_to_node_idx.get(&id) {
+                                match outcome {
+                                    Err(e) => {
+                                        finish_node_early(
+                                            &mut nodes,
+                                            &mut load_tasks,
+                                            &ctx,
+                                            &mut finished,
+                                            idx,
+                                            Err(e),
+                                        );
+                                    }
+                                    Ok((rsplug::EarlyOutcome::Skipped, repo_canon)) => {
+                                        finish_node_early(
+                                            &mut nodes,
+                                            &mut load_tasks,
+                                            &ctx,
+                                            &mut finished,
+                                            idx,
+                                            Ok((None, repo_canon)),
+                                        );
+                                    }
+                                    Ok((early, _)) => {
+                                        // nodes[idx].plugin は resolved（promotion 済み）。dummy は破棄。
+                                        nodes[idx].early = Some(EarlySlot::Done(early));
+                                        Self::late(&mut nodes, &mut load_tasks, &ctx, idx);
+                                    }
+                                }
+                                drop(plugin);
+                            } else if let Some(staged) = staging.get_mut(&id) {
+                                staged.state = StagedState::Done(outcome);
+                                drop(plugin);
+                            } else {
+                                drop(plugin);
+                            }
+                        }
+                    }
+                }
+                Some(jr) = load_tasks.join_next(), if !load_tasks.is_empty() => {
+                    let LoadDone { idx, outcome } = jr.map_err(|e| {
+                        Error::Io(std::io::Error::other(format!("load task panicked: {e}")))
+                    })?;
+                    // LATE 完了（成功/エラー問わず）を格納し、依存元の pending_deps を進める。
+                    finished.push((idx, outcome.map(|p| (p.loaded, p.canon_to_remove))));
+                    let dependents = std::mem::take(&mut nodes[idx].dependents);
+                    for dep_idx in dependents {
+                        if nodes[dep_idx].pending_deps > 0 {
+                            nodes[dep_idx].pending_deps -= 1;
+                        }
+                        Self::late(&mut nodes, &mut load_tasks, &ctx, dep_idx);
+                    }
+                }
+                Some(jr) = chunk_tasks.join_next(), if !chunk_tasks.is_empty() => {
+                    let (result, chunk_canonicals) = match jr {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "[rsplug] GraphQL chunk join error: {e}; affected plugins fall back to per-repo"
+                            );
+                            // A task panic must not strand the staged keys forever.  The
+                            // normal task cannot panic, but route this defensively as a
+                            // transient shared failure if JoinSet reports one.
+                            (Err(rsplug::util::github::ApiError::Transient), Vec::new())
+                        }
+                    };
+                    let err_reason = match &result {
+                        Ok(_) => None,
+                        Err(rsplug::util::github::ApiError::RateLimited) => {
+                            Some("rate-limited".to_string())
+                        }
+                        Err(err) => Some(format!("{err:?}")),
+                    };
+                    let oid_map = result.unwrap_or_default();
+                    let chunk_size = chunk_canonicals.len();
+                    for canon in &chunk_canonicals {
+                        let oid = if err_reason.is_some() {
+                            None
+                        } else {
+                            let rest = canon.strip_prefix("github.com/").unwrap_or(canon);
+                            let mut parts = rest.split('/');
+                            let owner = parts.next().unwrap_or("");
+                            let repo = parts.next().unwrap_or("");
+                            oid_map
+                                .get(&(owner.to_string(), repo.to_string()))
+                                .cloned()
+                                .flatten()
+                                .map(Arc::<str>::from)
+                        };
+                        // 該当キー（Node/Staged）の rev を確定し、EARLY fan-out。
+                        if let Some(keys) = canonical_to_keys.remove(canon) {
+                            for key in keys {
+                                match key {
+                                    EarlyKey::Node(idx) => {
+                                        nodes[idx].rev = Some(LoadRev::Resolved(oid.clone()));
+                                        Self::early(&mut nodes, &mut early_tasks, &ctx, idx);
+                                    }
+                                    EarlyKey::Staged(id) => {
+                                        if let Some(&idx) = staged_id_to_node_idx.get(&id) {
+                                            // promotion 済み。nodes へ。
+                                            nodes[idx].rev = Some(LoadRev::Resolved(oid.clone()));
+                                            Self::early(
+                                                &mut nodes,
+                                                &mut early_tasks,
+                                                &ctx,
+                                                idx,
+                                            );
+                                        } else if let Some(staged) = staging.get_mut(&id) {
+                                            // promotion 前。staging へ。
+                                            staged.rev = Some(LoadRev::Resolved(oid.clone()));
+                                            Self::early_staged(
+                                                &mut staging,
+                                                &mut early_tasks,
+                                                &ctx,
+                                                &id,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // ParsePhaseDone may have filled a final chunk while the bounded
+                    // task window was full.  Refill the window whenever one task
+                    // completes, otherwise those queued requests would never run.
+                    if parse_done {
+                        Self::graphql(
+                            &mut graphql_batch,
+                            &mut chunk_tasks,
+                            &ctx.network,
+                            &ctx.breaker,
+                            &ctx.http_client,
+                            &token_str,
+                            true,
+                        );
+                    }
+                    if let Some(reason) = err_reason {
+                        msg(Message::GraphQLBatchFailed { reason });
+                    }
+                    graphql_resolved += chunk_size;
+                    if graphql_total > 0 && graphql_progress_sent {
+                        msg(Message::GraphQLResolveProgress {
+                            resolved: graphql_resolved,
+                            total: graphql_total,
+                        });
+                    }
+                }
+                Some(jr) = catalog_tasks.join_next(), if !catalog_tasks.is_empty() => {
+                    let done = jr.map_err(|e| {
+                        Error::Io(std::io::Error::other(format!("catalog task panicked: {e}")))
+                    })?;
+                    if should_resolve_graphql(done.install, done.update, done.installed) {
+                        graphql_batch.push(rsplug::util::github::GithubRev {
+                            owner: done.owner,
+                            repo: done.repo,
+                            rev: done.rev.as_deref().map(ToString::to_string),
+                        });
+                        graphql_total += 1;
+                        canonical_to_keys
+                            .entry(done.canonical)
+                            .or_default()
+                            .push(EarlyKey::Staged(done.id));
+                        Self::graphql(
+                            &mut graphql_batch,
+                            &mut chunk_tasks,
+                            &ctx.network,
+                            &ctx.breaker,
+                            &ctx.http_client,
+                            &token_str,
+                            false,
+                        );
+                    } else if let Some(staged) = staging.get_mut(&done.id) {
+                        staged.rev = Some(LoadRev::Auto);
+                        Self::early_staged(&mut staging, &mut early_tasks, &ctx, &done.id);
+                    } else if let Some(&idx) = staged_id_to_node_idx.get(&done.id) {
+                        nodes[idx].rev = Some(LoadRev::Auto);
+                        Self::early(&mut nodes, &mut early_tasks, &ctx, idx);
+                    }
+                }
+                else => {
+                    // parse 完了 + 全 chunk/EARLY/LATE 完了。
+                    // staging が残っていれば promotion 忘れ（論理バグ）。
+                    if !staging.is_empty() {
+                        return Err(Error::Io(std::io::Error::other(
+                            "scheduler shutdown with unpromoted staging entries",
+                        )));
+                    }
+                    // rev 未確定（chunk panic 等）のノードを救済: per-repo fallback で EARLY。
+                    let mut rescued = false;
+                    for idx in 0..nodes.len() {
+                        if nodes[idx].rev.is_none()
+                            && nodes[idx].plugin.is_some()
+                            && nodes[idx].early.is_none()
+                        {
+                            nodes[idx].rev = Some(LoadRev::Resolved(None));
+                            Self::early(&mut nodes, &mut early_tasks, &ctx, idx);
+                            rescued = true;
+                        }
+                    }
+                    if !rescued {
+                        // 依存グラフは DAG（try_dag で循環検出済み）なので、全 chunk/EARLY/LATE
+                        // 完了後に未処理が残ることは理論上ない。残っていればデッドロック。
+                        for state in &nodes {
+                            if state.plugin.is_some() || state.early.is_some() {
+                                return Err(Error::Io(std::io::Error::other(
+                                    "scheduler deadlock: plugin never became ready",
+                                )));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        msg(Message::LoadDone);
+        let (mut loaded, lock_infos, remove_canons) = finished
+            .into_iter()
+            .try_fold(
+                (Vec::new(), Vec::new(), Vec::new()),
+                |(mut plugins, mut locks, mut remove_canons), (idx, res)| {
+                    let (result, canon_to_remove) = res?;
+                    if let Some((loaded, lock_info)) = result {
+                        plugins.push((idx, loaded));
+                        if let Some(lock_info) = lock_info {
+                            locks.push(lock_info);
+                        }
+                    }
+                    if let Some(canon) = canon_to_remove {
+                        remove_canons.push(canon);
+                    }
+                    Ok::<_, Box<Error>>((plugins, locks, remove_canons))
+                },
+            )
+            .map_err(|e| *e)?;
+        rsplug::propagate_lua_module_triggers(&mut loaded, &node_depends);
+        let plugins: BinaryHeap<rsplug::LoadedPlugin> =
+            loaded.into_iter().map(|(_, plugin)| plugin).collect();
+        let inputs =
+            rsplug::selection::encode(inputs.expect("complete parse"), &ctx.catalogs).await?;
+        Ok((plugins, lock_infos, remove_canons, inputs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::RunMode;
+    use std::collections::BTreeMap;
+
+    /// Step 4: `run_load_scheduler` が Parsed 到着順で EARLY を kick し、ParsePhaseDone
+    /// 後に LATE を実行して、正しい LoadedPlugin を生成することを検証する。
+    /// script-only プラグイン（repo なし）でネットワーク・キャッシュ不要。
+    #[tokio::test]
+    async fn run_load_scheduler_streams_script_only_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = LoadCtx {
+            mode: RunMode::Refresh,
+            locked_map: Arc::new(BTreeMap::new()),
+            network: adaptive_semaphore::NetworkLimits::new(
+                adaptive_semaphore::AdaptiveSemaphore::new(),
+                16,
+            ),
+            breaker: Arc::new(rsplug::util::github::CircuitBreaker::new()),
+            http_client: reqwest::Client::new(),
+            cache_dir: tmp.path().to_path_buf(),
+            catalogs: Arc::new(rsplug::RepoJobRegistry::new()),
+        };
+        let (parse_tx, parse_rx) = tokio::sync::mpsc::unbounded_channel::<SchedEvent>();
+        let c1: rsplug::Config =
+            toml::from_str("[[plugins]]\nlua_start = \"vim.g.a = 1\"").unwrap();
+        let c2: rsplug::Config =
+            toml::from_str("[[plugins]]\nlua_start = \"vim.g.b = 2\"").unwrap();
+        parse_tx
+            .send(SchedEvent::Parsed {
+                index: 0,
+                config: c1,
+            })
+            .unwrap();
+        parse_tx
+            .send(SchedEvent::Parsed {
+                index: 1,
+                config: c2,
+            })
+            .unwrap();
+        parse_tx
+            .send(SchedEvent::ParsePhaseDone { total: 2 })
+            .unwrap();
+        drop(parse_tx);
+
+        let (plugins, _locks, _remove, _) = run_load_scheduler(parse_rx, ctx, None, false)
+            .await
+            .unwrap();
+
+        // script-only 2個 → 2つの LoadedPlugin（異なる plugin_id）。
+        // EARLY（ScriptOnly）→ LATE（assemble）が Parsed 到着順 + ParsePhaseDone promotion
+        // で正しく完了した証拠。
+        assert_eq!(plugins.len(), 2, "expected 2 loaded plugins");
+        let ids: Vec<_> = plugins.iter().map(|p| p.plugin_id()).collect();
+        assert_ne!(ids[0], ids[1], "plugin_ids must differ");
+    }
+
+    /// Step 4 × Step 2: 依存（depends）のあるプラグインが、streaming と BFS の協調で
+    /// デッドロックなく正しくロードされること。child は base に依存し、到着順は逆
+    /// （child 先、base 後）。promotion 後の `pending_deps` ゲートが正しく働く証拠。
+    #[tokio::test]
+    async fn run_load_scheduler_resolves_dependency_with_streaming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = LoadCtx {
+            mode: RunMode::Refresh,
+            locked_map: Arc::new(BTreeMap::new()),
+            network: adaptive_semaphore::NetworkLimits::new(
+                adaptive_semaphore::AdaptiveSemaphore::new(),
+                16,
+            ),
+            breaker: Arc::new(rsplug::util::github::CircuitBreaker::new()),
+            http_client: reqwest::Client::new(),
+            cache_dir: tmp.path().to_path_buf(),
+            catalogs: Arc::new(rsplug::RepoJobRegistry::new()),
+        };
+        let (parse_tx, parse_rx) = tokio::sync::mpsc::unbounded_channel::<SchedEvent>();
+        // 到着順は依存逆順（child → base）。Plugin::resolve が topo 順に並べ直す。
+        let child: rsplug::Config = toml::from_str(
+            "[[plugins]]\nname = \"child\"\nlua_start = \"vim.g.child = true\"\ndepends = [\"base\"]",
+        )
+        .unwrap();
+        let base: rsplug::Config =
+            toml::from_str("[[plugins]]\nname = \"base\"\nlua_start = \"vim.g.base = true\"")
+                .unwrap();
+        parse_tx
+            .send(SchedEvent::Parsed {
+                index: 0,
+                config: child,
+            })
+            .unwrap();
+        parse_tx
+            .send(SchedEvent::Parsed {
+                index: 1,
+                config: base,
+            })
+            .unwrap();
+        parse_tx
+            .send(SchedEvent::ParsePhaseDone { total: 2 })
+            .unwrap();
+        drop(parse_tx);
+
+        let (plugins, _locks, _remove, _) = run_load_scheduler(parse_rx, ctx, None, false)
+            .await
+            .unwrap();
+
+        // base と child の2つがデッドロックなくロードされる（依存 LATE 完了ゲート正常）。
+        assert_eq!(plugins.len(), 2, "dependency did not resolve cleanly");
+        let ids: Vec<_> = plugins.iter().map(|p| p.plugin_id()).collect();
+        assert_ne!(ids[0], ids[1], "plugin_ids must differ");
+    }
+
+    #[tokio::test]
+    async fn run_load_scheduler_skips_all_missing_cached_plugins_without_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = LoadCtx {
+            mode: RunMode::Refresh,
+            locked_map: Arc::new(BTreeMap::new()),
+            network: adaptive_semaphore::NetworkLimits::new(
+                adaptive_semaphore::AdaptiveSemaphore::new(),
+                16,
+            ),
+            breaker: Arc::new(rsplug::util::github::CircuitBreaker::new()),
+            http_client: reqwest::Client::new(),
+            cache_dir: tmp.path().to_path_buf(),
+            catalogs: Arc::new(rsplug::RepoJobRegistry::new()),
+        };
+        let (parse_tx, parse_rx) = tokio::sync::mpsc::unbounded_channel::<SchedEvent>();
+        let config: rsplug::Config = toml::from_str(
+            r#"
+            [[plugins]]
+            repo = "owner/missing-one"
+
+            [[plugins]]
+            repo = "owner/missing-two"
+
+            [[plugins]]
+            repo = "owner/missing-three"
+            "#,
+        )
+        .unwrap();
+        parse_tx
+            .send(SchedEvent::Parsed { index: 0, config })
+            .unwrap();
+        parse_tx
+            .send(SchedEvent::ParsePhaseDone { total: 1 })
+            .unwrap();
+        drop(parse_tx);
+
+        let (plugins, _locks, mut remove_canons, _) =
+            run_load_scheduler(parse_rx, ctx, None, false)
+                .await
+                .unwrap();
+
+        assert!(plugins.is_empty());
+        remove_canons.sort();
+        assert_eq!(
+            remove_canons,
+            vec![
+                "github.com/owner/missing-one",
+                "github.com/owner/missing-three",
+                "github.com/owner/missing-two",
+            ]
+        );
+    }
+}
