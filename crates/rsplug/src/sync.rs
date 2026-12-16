@@ -140,14 +140,11 @@ pub(super) async fn synchronize(
                             source,
                         }
                     })?;
-                    // Error::Parse が大きいので Box に詰める（clippy::result_large_err 回避）。
                     let parsed = tokio::task::spawn_blocking(move || {
-                        toml::from_str::<rsplug::Config>(&input).map_err(|source| {
-                            Box::new(Error::Parse {
-                                source,
-                                path,
-                                input,
-                            })
+                        toml::from_str::<rsplug::Config>(&input).map_err(|source| Error::Parse {
+                            source: Box::new(source),
+                            path,
+                            input,
                         })
                     })
                     .await
@@ -155,8 +152,7 @@ pub(super) async fn synchronize(
                         Error::Io(std::io::Error::other(format!(
                             "config parse task failed: {e}"
                         )))
-                    })?
-                    .map_err(|boxed| *boxed)?;
+                    })??;
                     let _ = parse_tx.send(SchedEvent::Parsed {
                         index,
                         config: parsed,

@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) enum Error {
     #[error("{}", format_toml_parse_error(path, input, source))]
     Parse {
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
         path: PathBuf,
         input: String,
     },
