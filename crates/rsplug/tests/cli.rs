@@ -92,6 +92,8 @@ fn missing_config_input_is_parse_error() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let output = isolated_command(&dir).output().expect("run without config");
     assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("CONFIG_FILES"), "{stderr}");
 }
 
 #[test]
@@ -304,16 +306,25 @@ fn completion_rejects_an_unsupported_explicit_shell() {
 }
 
 #[test]
-fn generation_modes_are_exclusive_with_normal_cli_inputs() {
+fn standalone_flags_reject_explicit_inputs_and_version() {
     let normal_inputs: &[&[&str]] = &[
         &["--install"],
         &["--update"],
         &["--locked"],
         &["--lockfile", "custom.lock.json"],
         &["a.toml"],
+        &["--version"],
+        &["-V"],
     ];
 
-    for generation in [&["--man"][..], &["--completion", "bash"][..]] {
+    for generation in [
+        &["--man"][..],
+        &["--completion", "bash"],
+        &["--list-generations"],
+        &["--switch-generation", "retained"],
+        &["--alias", "retained"],
+        &["--unalias", "retained"],
+    ] {
         for normal in normal_inputs {
             let dir = fixture();
             let mut args = Vec::from(generation);

@@ -20,6 +20,7 @@ use std::{
     bin = "rsplug",
     about,
     version,
+    disable_version_flag,
     usage = "Usage: rsplug [OPTIONS] <CONFIG_FILES>...\n       rsplug --watch [OPTIONS] <CONFIG_FILES>...\n       rsplug --list-generations\n       rsplug --switch-generation <ID_OR_ALIAS>\n       rsplug --alias <NAME=ID>\n       rsplug --unalias <NAME>\n       rsplug --completion [SHELL]\n       rsplug --man",
     unknown_flags = "error",
     args_override_self = false,
@@ -65,40 +66,15 @@ struct Args {
     /// Remove a generation alias without changing the active generation
     #[usage(long, value_name = "NAME", exclusive)]
     unalias: Option<String>,
-    /// Glob-patterns of the config files. Split by ':' to specify multiple patterns
+    // 組み込みの version は exclusive の検査前に終了する。-V の重複は従来どおり許す。
+    /// Print version
+    #[usage(short = 'V', long, count)]
+    version: u8,
     #[usage(
         arg,
-        required_unless = [
-            "--completion",
-            "--man",
-            "--list-generations",
-            "--switch-generation", "--alias", "--unalias"
-        ],
-        env = "RSPLUG_CONFIG_FILES",
         delimiter = ':',
-        hide_env_values
+        help = "Glob-patterns of the config files. Split by ':' to specify multiple patterns\n[env: RSPLUG_CONFIG_FILES]"
     )]
-    config_files: Vec<String>,
-}
-
-#[derive(usage::Cli, Debug)]
-#[usage(bin = "rsplug", unknown_flags = "error", args_override_self = false)]
-struct StandaloneArgs {
-    #[usage(long, value_enum, value_name = "SHELL", value_optional, exclusive)]
-    completion: Option<Option<CompletionShell>>,
-    #[usage(long, exclusive)]
-    man: bool,
-    #[usage(long, exclusive)]
-    list_generations: bool,
-    #[usage(long, value_name = "ID", exclusive)]
-    switch_generation: Option<String>,
-    /// Name and retain a generation (NAME=ID, or NAME for current)
-    #[usage(long, value_name = "NAME=ID", exclusive)]
-    alias: Option<String>,
-    /// Remove a generation alias without changing the active generation
-    #[usage(long, value_name = "NAME", exclusive)]
-    unalias: Option<String>,
-    #[usage(arg)]
     config_files: Vec<String>,
 }
 
@@ -141,26 +117,6 @@ impl CompletionShell {
             _ => Err(shell.map(|value| value.to_string_lossy().into_owned())),
         }
     }
-}
-
-/// 設定ファイルを読まずに完結するモード（`--completion`/`--man`/世代操作）か。
-/// これらは `RSPLUG_CONFIG_FILES` を無視するため、通常の引数解析より先に判定する。
-fn standalone_mode_requested() -> bool {
-    std::env::args_os()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| {
-            let arg = arg.to_string_lossy();
-            ["--man", "--list-generations"].contains(&arg.as_ref())
-                || [
-                    "--completion",
-                    "--switch-generation",
-                    "--alias",
-                    "--unalias",
-                ]
-                .iter()
-                .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
-        })
 }
 
 /// 経過時間を `--list-generations` 用に丸めて表す。
@@ -388,62 +344,77 @@ fn should_resolve_graphql(install: bool, update: bool, installed: bool) -> bool 
 }
 
 async fn app() -> Result<(), Error> {
-    if standalone_mode_requested() {
-        let StandaloneArgs {
-            completion,
-            man,
-            list_generations: list,
-            switch_generation,
-            alias,
-            unalias,
-            config_files: _,
-        } = StandaloneArgs::parse();
-
-        if list {
-            return list_generations().await;
-        }
-        if let Some(spec) = alias {
-            let (name, query) = spec
-                .split_once('=')
-                .map_or((spec.as_str(), None), |(n, q)| (n, Some(q)));
-            let id = rsplug::pack_plan::set_alias(DEFAULT_APP_DIR.as_path(), name, query).await?;
-            writeln!(std::io::stdout().lock(), "{name} -> {id}")?;
-            return Ok(());
-        }
-        if let Some(name) = unalias {
-            rsplug::pack_plan::remove_alias(DEFAULT_APP_DIR.as_path(), &name).await?;
-            writeln!(std::io::stdout().lock(), "removed alias {name}")?;
-            return Ok(());
-        }
-        if let Some(query) = switch_generation {
-            let generation =
-                rsplug::pack_plan::switch_generation(DEFAULT_APP_DIR.as_path(), &query).await?;
-            writeln!(
-                std::io::stdout().lock(),
-                "switched to generation {}; restart Neovim to use it",
-                generation.id
-            )?;
-            return Ok(());
-        }
-
-        if let Some(shell) = completion {
-            let shell = shell
-                .map_or_else(CompletionShell::detect, Ok)
-                .map_err(|shell| Error::CompletionShellDetection { shell })?;
-            std::io::stdout()
-                .lock()
-                .write_all(Args::completion_script(shell.into()).as_bytes())?;
-            return Ok(());
-        }
-        if man {
-            let spec = Args::to_kdl().parse::<usage_docs::Spec>()?;
-            let manpage = usage_docs::docs::manpage::ManpageRenderer::new(spec).render()?;
-            std::io::stdout().lock().write_all(manpage.as_bytes())?;
-        }
+    let mut args = Args::parse();
+    if args.version > 0 {
+        writeln!(
+            std::io::stdout().lock(),
+            "rsplug {}",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        return Ok(());
+    }
+    if args.list_generations {
+        return list_generations().await;
+    }
+    if let Some(spec) = args.alias {
+        let (name, query) = spec
+            .split_once('=')
+            .map_or((spec.as_str(), None), |(n, q)| (n, Some(q)));
+        let id = rsplug::pack_plan::set_alias(DEFAULT_APP_DIR.as_path(), name, query).await?;
+        writeln!(std::io::stdout().lock(), "{name} -> {id}")?;
+        return Ok(());
+    }
+    if let Some(name) = args.unalias {
+        rsplug::pack_plan::remove_alias(DEFAULT_APP_DIR.as_path(), &name).await?;
+        writeln!(std::io::stdout().lock(), "removed alias {name}")?;
+        return Ok(());
+    }
+    if let Some(query) = args.switch_generation {
+        let generation =
+            rsplug::pack_plan::switch_generation(DEFAULT_APP_DIR.as_path(), &query).await?;
+        writeln!(
+            std::io::stdout().lock(),
+            "switched to generation {}; restart Neovim to use it",
+            generation.id
+        )?;
         return Ok(());
     }
 
-    let args = Args::parse();
+    if let Some(shell) = args.completion {
+        let shell = shell
+            .map_or_else(CompletionShell::detect, Ok)
+            .map_err(|shell| Error::CompletionShellDetection { shell })?;
+        std::io::stdout()
+            .lock()
+            .write_all(Args::completion_script(shell.into()).as_bytes())?;
+        return Ok(());
+    }
+    if args.man {
+        let mut spec = Args::to_kdl().parse::<usage_docs::Spec>()?;
+        // CLI 上の環境変数の注記は man では標準の Environment 欄に出す。
+        let config = &mut spec.cmd.args[0];
+        if let Some((help, _)) = config.help.as_deref().and_then(|s| s.split_once('\n')) {
+            config.help = Some(help.to_owned());
+        }
+        config.env = Some("RSPLUG_CONFIG_FILES".into());
+        let manpage = usage_docs::docs::manpage::ManpageRenderer::new(spec).render()?;
+        std::io::stdout().lock().write_all(manpage.as_bytes())?;
+        return Ok(());
+    }
+
+    // usage 6.5 は env も明示引数として exclusive と衝突させる。
+    // 通常モードで設定ファイルの指定がないときだけ、環境変数から補う。
+    if args.config_files.is_empty() {
+        let Ok(files) = std::env::var("RSPLUG_CONFIG_FILES") else {
+            let error = usage::Error::MissingRequired {
+                name: Args::command().args[0].name,
+            };
+            eprint!("{}", usage::render_failure(Args::spec(), &[], &error));
+            std::process::exit(2);
+        };
+        args.config_files
+            .extend(files.split(':').map(str::to_owned));
+    }
     if !args.plugin.is_empty() && !args.install && !args.update {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
