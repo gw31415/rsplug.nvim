@@ -74,12 +74,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: RUST_TEST_THREADS=1 cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Package leaf crates
-        run: |
-          cargo package --locked -p rsplug-adaptive-semaphore
-          cargo package --locked -p rsplug-dag
-          cargo package --locked -p rsplug-file-specifier
-          cargo package --locked -p rsplug-fts
+      - name: Package and verify all crates
+        run: cargo package --locked --workspace
 
   build:
     name: Build ${{ matrix.target }}

@@ -26,10 +26,12 @@ wait_visible() {
   return 1
 }
 
+# --no-verify: the release workflow's test job already verified every crate of this
+# commit, and a failure here would come after earlier crates were irrevocably published.
 publish_one() {
   local crate="$1" status local_archive remote_archive local_sha remote_sha
   echo "→ Packaging $crate $VERSION"
-  (cd "$ROOT" && cargo package --locked -p "$crate")
+  (cd "$ROOT" && cargo package --locked --no-verify -p "$crate")
   local_archive="$ROOT/target/package/$crate-$VERSION.crate"
   [[ -f "$local_archive" ]] || {
     echo "error: missing package archive $local_archive" >&2
@@ -41,7 +43,7 @@ publish_one() {
   case "$status" in
     404)
       echo "→ Publishing $crate $VERSION"
-      (cd "$ROOT" && cargo publish --locked -p "$crate")
+      (cd "$ROOT" && cargo publish --locked --no-verify -p "$crate")
       wait_visible "$crate" "$VERSION"
       ;;
     200)
