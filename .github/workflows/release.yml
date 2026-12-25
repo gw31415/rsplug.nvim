@@ -96,7 +96,8 @@ jobs:
             target: aarch64-apple-darwin
             archive: tar.gz
             args: --features vendored
-          - os: macos-15-intel
+          # Cross-compiled: the Intel runner takes over twice as long.
+          - os: macos-15
             target: x86_64-apple-darwin
             archive: tar.gz
             args: --features vendored
@@ -291,10 +292,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
-          # Publishing a draft via PATCH does not mark it as the latest release by itself,
-          # and tools resolving "latest" (e.g. mise's github backend) follow that flag.
-          make_latest=true
-          [[ "$prerelease" == true ]] && make_latest=false
           gh api --method PATCH \
             "repos/$GITHUB_REPOSITORY/releases/$release_id" \
-            -f draft=false -F prerelease="$prerelease" -f make_latest="$make_latest"
+            -f draft=false -F prerelease="$prerelease"
+          # GitHub ignores make_latest in the request that publishes a draft, and tools
+          # resolving "latest" (e.g. mise's github backend) follow that flag.
+          if [[ "$prerelease" == false ]]; then
+            gh api --method PATCH \
+              "repos/$GITHUB_REPOSITORY/releases/$release_id" -f make_latest=true
+          fi
