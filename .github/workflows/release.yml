@@ -84,7 +84,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    needs: [preflight, test-and-package]
+    needs: preflight
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -111,10 +111,16 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
-        with:
-          key: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | tr -d '\r')"
+          [[ -n "$channel" ]] || {
+            echo "no channel in rust-toolchain.toml" >&2; exit 1;
+          }
+          rustup toolchain install "$channel" --profile minimal --target ${{ matrix.target }} --no-self-update
+          # Overrides the toolchain file, whose extra components would otherwise be auto-installed.
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - name: Build binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p rsplug
       - name: Package and verify version (Unix)
@@ -149,7 +155,8 @@ jobs:
   assemble-and-attest:
     name: Assemble checksums and attest
     runs-on: ubuntu-24.04
-    needs: build
+    # Release gate: nothing is attested, drafted or published unless tests and every build passed.
+    needs: [test-and-package, build]
     permissions:
       contents: read
       id-token: write
