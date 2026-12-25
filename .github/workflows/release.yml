@@ -95,9 +95,11 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
+            args: --features vendored
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
+            args: --features vendored
           # Keep this label until a supported fixed Windows image is selected.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -118,7 +120,7 @@ jobs:
           # Overrides the toolchain file, whose extra components would otherwise be auto-installed.
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - name: Build binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p rsplug
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rsplug ${{ matrix.args }}
       - name: Package and verify version (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -127,6 +129,13 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           binary="target/${{ matrix.target }}/release/rsplug"
           test "$("$binary" --version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?' | head -n1)" = "$version"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Anything outside these two prefixes is missing on a stock Mac.
+            libraries="$(otool -L "$binary" | tail -n +2)"
+            ! grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' <<<"$libraries" || {
+              echo "binary links libraries that macOS does not ship" >&2; exit 1;
+            }
+          fi
           mkdir -p dist
           cp "$binary" dist/rsplug
           tar czf "rsplug-${{ matrix.target }}-${version}.tar.gz" -C dist rsplug

@@ -6,6 +6,11 @@ repository.workspace = true
 description = "A blazingly fast Neovim plugin manager written in Rust"
 license.workspace = true
 
+[features]
+# Builds OpenSSL (for libssh2) and libgit2 into the binary. The macOS release assets
+# need it: macOS ships neither, and the build would link the runner's Homebrew copies.
+vendored = ["git2/vendored-libgit2", "git2/vendored-openssl"]
+
 [dependencies]
 tokio.workspace = true
 hashbrown.workspace = true
