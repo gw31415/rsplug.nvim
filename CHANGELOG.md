@@ -1,3 +1,8 @@
+# v0.6.1
+
+- The macOS binaries no longer need Homebrew. v0.6.0 failed to start unless
+  OpenSSL (and libgit2 on Intel) was installed there; both are now built in.
+
 # v0.6.0
 
 - **Breaking cache layout:** rebuild into a fresh cache with your TOML and
