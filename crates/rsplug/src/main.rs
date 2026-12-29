@@ -548,10 +548,9 @@ async fn synchronize(
                             source,
                         }
                     })?;
-                    // Error::Parse が大きいので Box に詰める（clippy::result_large_err 回避）。
                     let parsed = tokio::task::spawn_blocking(move || {
                         toml::from_str::<rsplug::Config>(&input).map_err(|source| {
-                            Box::new(Error::Parse {
+                            Box::new(ConfigParseError {
                                 source,
                                 path,
                                 input,
@@ -563,8 +562,7 @@ async fn synchronize(
                         Error::Io(std::io::Error::other(format!(
                             "config parse task failed: {e}"
                         )))
-                    })?
-                    .map_err(|boxed| *boxed)?;
+                    })??;
                     let _ = parse_tx.send(SchedEvent::Parsed {
                         index,
                         config: parsed,
@@ -1743,13 +1741,19 @@ static DEFAULT_APP_DIR: Lazy<PathBuf> = Lazy::new(|| {
 static DEFAULT_REPOCACHE_DIR: Lazy<PathBuf> = Lazy::new(|| DEFAULT_APP_DIR.join("repos"));
 
 #[derive(Debug, thiserror::Error)]
+#[error("{}", format_toml_parse_error(path, input, source))]
+struct ConfigParseError {
+    source: toml::de::Error,
+    path: PathBuf,
+    input: String,
+}
+
+#[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("{}", format_toml_parse_error(path, input, source))]
-    Parse {
-        source: toml::de::Error,
-        path: PathBuf,
-        input: String,
-    },
+    // The blocking parser already boxes this diagnostic. Keep it boxed so
+    // unrelated scheduler results do not carry space for the whole payload.
+    #[error(transparent)]
+    Parse(#[from] Box<ConfigParseError>),
     #[error("failed to read config {}: {source}", path.display())]
     ConfigRead {
         path: PathBuf,

@@ -19,61 +19,52 @@ impl MergePlanner {
         items.sort_by(|left, right| left.key.cmp(&right.key));
 
         let mut groups: Vec<Option<MergeEntry>> = Vec::with_capacity(items.len());
-        let mut ordered = BTreeSet::<(MergeSortKey, usize)>::new();
-        for item in items {
-            let mut pending = Some(item);
-            loop {
-                let mut merged = false;
-                let candidates = ordered.iter().map(|(_, index)| *index).collect::<Vec<_>>();
-                for i in candidates {
-                    crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::MergeAttempt);
-                    let Some(candidate) = groups[i].take() else {
-                        continue;
-                    };
-                    ordered.remove(&(candidate.key.clone(), i));
-                    let current = pending
-                        .take()
-                        .expect("merge candidate loop must retain a pending plugin");
-                    let pending_key = current.key;
-                    let pending_plugin = current.plugin;
-                    match candidate.plugin + pending_plugin {
-                        (merged_group, None) => {
-                            pending = Some(MergeEntry {
-                                key: MergeSortKey::new(&merged_group),
-                                plugin: merged_group,
-                            });
-                            merged = true;
+        let mut candidates = BTreeSet::<(MergeSortKey, usize)>::new();
+        for mut item in items {
+            // Items arrive in LazyType order and a merge never changes it.
+            // Disabled user plugins still belong in the output, never in a probe.
+            if item.plugin.merge_enabled || item.plugin.is_lazy_registration {
+                if candidates
+                    .first()
+                    .is_some_and(|(key, _)| key.lazy_type != item.key.lazy_type)
+                {
+                    candidates.clear();
+                }
+                loop {
+                    let mut consumed = None;
+                    for (key, index) in &candidates {
+                        let index = *index;
+                        if key.is_lazy_registration != item.key.is_lazy_registration {
+                            continue;
+                        }
+                        crate::rsplug::perf::incr(crate::rsplug::perf::PerfOp::MergeAttempt);
+                        let mut candidate = groups[index].take().expect("live merge candidate");
+                        let (left, rest) = candidate.plugin + item.plugin;
+                        if let Some(right) = rest {
+                            // A failed probe changes neither key. Leave the tree intact.
+                            candidate.plugin = left;
+                            groups[index] = Some(candidate);
+                            item.plugin = right;
+                        } else {
+                            consumed = Some((candidate.key, index));
+                            item.key = MergeSortKey::new(&left);
+                            item.plugin = left;
                             break;
                         }
-                        (candidate_plugin, Some(rest)) => {
-                            let entry = MergeEntry {
-                                key: candidate.key,
-                                plugin: candidate_plugin,
-                            };
-                            ordered.insert((entry.key.clone(), i));
-                            groups[i] = Some(entry);
-                            pending = Some(MergeEntry {
-                                key: pending_key,
-                                plugin: rest,
-                            });
-                        }
                     }
+                    let Some(consumed) = consumed else { break };
+                    candidates.remove(&consumed);
                 }
-                if !merged {
-                    break;
-                }
+                candidates.insert((item.key.clone(), groups.len()));
             }
-            let pending = pending.take().expect("merge retains an unmerged plugin");
-            let index = groups.len();
-            ordered.insert((pending.key.clone(), index));
-            groups.push(Some(pending));
+            groups.push(Some(item));
         }
-        plugs.extend(
-            ordered
-                .into_iter()
-                .filter_map(|(_, index)| groups[index].take())
-                .map(|entry| entry.plugin),
-        );
+
+        // Stable sorting preserves the old insertion-index tie break, including
+        // groups that acquired a new key after one or more successful merges.
+        let mut result: Vec<_> = groups.into_iter().flatten().collect();
+        result.sort_by(|a, b| a.key.cmp(&b.key));
+        plugs.extend(result.into_iter().map(|entry| entry.plugin));
     }
 }
 

@@ -2662,6 +2662,35 @@ mod tests {
     }
 
     #[test]
+    fn merge_planner_preserves_heap_order_across_trigger_groups() {
+        for offset in 0..24 {
+            let fixture = || {
+                let mut order: Vec<_> = (0..48).collect();
+                order.rotate_left(offset);
+                let mut plugins = property_plugins(&order);
+                for (i, plugin) in plugins.iter_mut().enumerate() {
+                    plugin.is_lazy_registration = i % 5 == 0;
+                    plugin.merge_enabled = i % 4 != 0;
+                    plugin.source_names.insert(format!("plugin-{i}"));
+                    if i % 3 != 0 {
+                        plugin.lazy_type = LazyType::Opt(BTreeSet::from([luam(if i % 2 == 0 {
+                            "one"
+                        } else {
+                            "two"
+                        })]));
+                    }
+                }
+                BinaryHeap::from(plugins)
+            };
+            let mut expected = fixture();
+            let mut actual = fixture();
+            LoadedPlugin::merge(&mut expected);
+            MergePlanner::plan(&mut actual);
+            assert_eq!(actual.as_slice(), expected.as_slice(), "rotation {offset}");
+        }
+    }
+
+    #[test]
     fn merge_disabled_start_user_plugins_are_not_merged() {
         let snapshot_a = snap("github.com/owner/a", b"rev-a");
         let snapshot_b = snap("github.com/owner/b", b"rev-b");
